@@ -1,0 +1,26 @@
+{% extends "base.html" %}
+{% block title %}Sign In — TrustVault{% endblock %}
+{% block content %}
+<div class="card auth-box">
+  <h1>Sign In</h1>
+  <p class="muted" style="margin-bottom: 16px;">Server-side session authentication with Argon2id verification.</p>
+  {% if error %}
+    <div class="alert alert-error">{{ error }}</div>
+  {% endif %}
+  <form method="post" action="/login">
+    <input type="hidden" name="next" value="{{ next }}">
+    <div class="form-group">
+      <label for="email">Email</label>
+      <input id="email" type="email" name="email" value="{{ email }}" required autocomplete="email">
+    </div>
+    <div class="form-group">
+      <label for="password">Password</label>
+      <input id="password" type="password" name="password" required autocomplete="current-password">
+    </div>
+    <button type="submit" class="btn" style="width: 100%;">Sign In</button>
+  </form>
+  <p class="muted" style="margin-top: 14px; text-align: center;">
+    Need an account? <a href="/register">Create one</a>
+  </p>
+</div>
+{% endblock %}

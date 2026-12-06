@@ -1,0 +1,183 @@
+{% extends "base.html" %}
+{% block title %}{{ doc.title }} — TrustVault{% endblock %}
+{% block content %}
+<div class="card-header">
+  <div>
+    <a href="/documents" class="muted">&larr; Back to My Documents</a>
+    <h1 style="margin-top: 6px;">{{ doc.title }}</h1>
+  </div>
+  <div style="display: flex; gap: 10px; align-items: center; flex-wrap: wrap;">
+    {% if permission == 'owner' %}
+      <span class="badge badge-owner">Owner</span>
+    {% elif permission == 'admin' %}
+      <span class="badge badge-owner">Admin</span>
+    {% elif permission == 'download' %}
+      <span class="badge badge-download">Can Download</span>
+    {% else %}
+      <span class="badge badge-view">View Only</span>
+    {% endif %}
+
+    {% if can_download %}
+      <a href="/documents/{{ doc.id }}/download" class="btn">Download File</a>
+    {% else %}
+      <span class="muted">Download disabled (view-only permission)</span>
+    {% endif %}
+  </div>
+</div>
+
+{% if flash %}
+  <div class="alert alert-success">{{ flash }}</div>
+{% endif %}
+{% if error %}
+  <div class="alert alert-error">{{ error }}</div>
+{% endif %}
+
+<div class="card">
+  <div class="grid-3">
+    <div>
+      <div class="muted">Original Filename</div>
+      <strong>{{ doc.original_filename }}</strong>
+    </div>
+    <div>
+      <div class="muted">Owner</div>
+      <strong>{{ owner.email }}</strong>
+    </div>
+    <div>
+      <div class="muted">Size &amp; Type</div>
+      <strong>{{ doc.size_bytes|format_bytes }} &middot; {{ doc.content_type }}</strong>
+    </div>
+  </div>
+  <div style="margin-top: 12px;">
+    <span class="muted">Document ID:</span> <span class="mono">{{ doc.id }}</span><br>
+    <span class="muted">SHA-256:</span> <span class="mono">{{ doc.sha256_digest }}</span>
+  </div>
+</div>
+
+<div class="card">
+  <div class="card-header">
+    <h2>Document Preview</h2>
+    <span class="muted">Served inline with <span class="mono">Cache-Control: no-store</span></span>
+  </div>
+  <iframe src="/documents/{{ doc.id }}/view" class="doc-frame" title="Document Preview"></iframe>
+</div>
+
+{% if can_manage %}
+  <div class="grid-2">
+    <div class="card">
+      <h2>Share With a Colleague</h2>
+      <p class="muted" style="margin-bottom: 12px;">Grant explicit <strong>view</strong> or <strong>download</strong> access.</p>
+      <form method="post" action="/documents/{{ doc.id }}/share">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <div class="form-group">
+          <label for="target_email">Recipient Email</label>
+          <input id="target_email" type="email" name="target_email" placeholder="colleague@company.com" required>
+        </div>
+        <div class="form-group">
+          <label for="permission">Permission Level</label>
+          <select id="permission" name="permission">
+            <option value="view">View Only (cannot download)</option>
+            <option value="download">View &amp; Download</option>
+          </select>
+        </div>
+        <button type="submit" class="btn">Grant Access</button>
+      </form>
+    </div>
+
+    <div class="card">
+      <h2>Danger Zone</h2>
+      <p class="muted" style="margin-bottom: 14px;">
+        Deleting removes the file from active access immediately and revokes all shares while preserving the audit trail.
+      </p>
+      <form method="post" action="/documents/{{ doc.id }}/delete" onsubmit="return confirm('Delete this document permanently from active access?');">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <button type="submit" class="btn btn-danger">Delete Document</button>
+      </form>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>Active Shares ({{ shares|length }})</h2>
+    {% if shares %}
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Colleague</th>
+              <th>Permission</th>
+              <th>Direct Share Link</th>
+              <th>Granted (UTC)</th>
+              <th>Revoke</th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for share in shares %}
+              <tr>
+                <td>{{ share.shared_with_user.email }}</td>
+                <td>
+                  {% if share.permission == 'download' %}
+                    <span class="badge badge-download">Download</span>
+                  {% else %}
+                    <span class="badge badge-view">View</span>
+                  {% endif %}
+                </td>
+                <td>
+                  <div class="share-link-box">
+                    <input type="text" readonly class="share-link-input" value="/s/{{ share.share_token }}">
+                  </div>
+                </td>
+                <td class="muted">{{ share.created_at.strftime('%Y-%m-%d %H:%M') }}</td>
+                <td>
+                  <form method="post" action="/documents/{{ doc.id }}/revoke" class="inline-form">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                    <input type="hidden" name="target_user_id" value="{{ share.shared_with_user_id }}">
+                    <button type="submit" class="btn btn-danger btn-sm">Revoke</button>
+                  </form>
+                </td>
+              </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    {% else %}
+      <p class="muted">Private — not shared with anyone.</p>
+    {% endif %}
+  </div>
+
+  <div class="card">
+    <div class="card-header">
+      <h2>Document Audit Trail</h2>
+      <a href="/audit?document_id={{ doc.id }}" class="btn btn-secondary btn-sm">Open Full Log</a>
+    </div>
+    {% if doc_audit %}
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Seq</th>
+              <th>When (UTC)</th>
+              <th>Actor</th>
+              <th>Action</th>
+              <th>Target / Perm</th>
+              <th>Entry Hash</th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for entry in doc_audit %}
+              <tr>
+                <td class="mono">#{{ entry.seq }}</td>
+                <td class="mono muted">{{ entry.created_at }}</td>
+                <td>{{ entry.actor_email }}</td>
+                <td><span class="badge badge-info">{{ entry.action }}</span></td>
+                <td>{{ entry.target_email or '-' }} {% if entry.permission %}({{ entry.permission }}){% endif %}</td>
+                <td class="mono muted">{{ entry.entry_hash[:16] }}&hellip;</td>
+              </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    {% else %}
+      <p class="muted">No audit entries yet.</p>
+    {% endif %}
+  </div>
+{% endif %}
+{% endblock %}

@@ -1,0 +1,9 @@
+{% extends "base.html" %}
+{% block title %}Error {{ status_code }} — TrustVault{% endblock %}
+{% block content %}
+<div class="card auth-box">
+  <h1>Error {{ status_code }}</h1>
+  <div class="alert alert-error">{{ detail }}</div>
+  <a href="/documents" class="btn">Back to My Documents</a>
+</div>
+{% endblock %}

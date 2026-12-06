@@ -1,0 +1,30 @@
+{% extends "base.html" %}
+{% block title %}TrustVault — Secure Document Sharing{% endblock %}
+{% block content %}
+<section class="hero">
+  <h1>Confidential Document Sharing, Enforced on the Server</h1>
+  <p class="muted" style="max-width: 680px; margin-bottom: 18px;">
+    Every document is private by default. Every permission check (view vs. download, ownership, and immediate revocation)
+    is enforced server-side against live database state and recorded in a tamper-evident, hash-chained audit trail.
+  </p>
+  <div style="display: flex; gap: 12px; flex-wrap: wrap;">
+    <a href="/register" class="btn">Create Account</a>
+    <a href="/login" class="btn btn-secondary">Sign In</a>
+  </div>
+</section>
+
+<div class="grid-3">
+  <div class="card">
+    <h2>Private by Default</h2>
+    <p class="muted">Uploaded blobs are stored outside the web root under random UUID keys and refused unless explicitly shared.</p>
+  </div>
+  <div class="card">
+    <h2>Instant Revocation</h2>
+    <p class="muted">Revoking access invalidates direct URLs, share tokens, and API endpoints on the very next request.</p>
+  </div>
+  <div class="card">
+    <h2>Tamper-Evident Audit</h2>
+    <p class="muted">Every login, upload, share, view, download, revoke, and denial is SHA-256 hash-chained and trigger-locked.</p>
+  </div>
+</div>
+{% endblock %}

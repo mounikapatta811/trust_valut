@@ -1,0 +1,37 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>{% block title %}TrustVault{% endblock %}</title>
+  <link rel="stylesheet" href="/static/css/app.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a href="/" class="brand">
+        <span class="brand-shield">&#x1F512;</span>
+        <span>TrustVault</span>
+      </a>
+      <nav class="nav-links">
+        {% if user is defined and user %}
+          <a href="/documents" class="nav-link">My Documents</a>
+          <a href="/audit" class="nav-link">Audit Trail</a>
+          <span class="user-pill">{{ user.email }} ({{ user.role }})</span>
+          <form action="/logout" method="post" class="inline-form">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <button type="submit" class="btn btn-secondary btn-sm">Log Out</button>
+          </form>
+        {% else %}
+          <a href="/login" class="nav-link">Sign In</a>
+          <a href="/register" class="btn btn-sm">Create Account</a>
+        {% endif %}
+      </nav>
+    </div>
+  </header>
+
+  <main class="container">
+    {% block content %}{% endblock %}
+  </main>
+</body>
+</html>

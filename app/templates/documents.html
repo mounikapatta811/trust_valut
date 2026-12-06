@@ -1,0 +1,124 @@
+{% extends "base.html" %}
+{% block title %}My Documents — TrustVault{% endblock %}
+{% block content %}
+<div class="card-header">
+  <div>
+    <h1>My Documents</h1>
+    <p class="muted">Documents are private by default until you explicitly share them.</p>
+  </div>
+  <a href="/audit" class="btn btn-secondary">View Audit Trail</a>
+</div>
+
+{% if flash %}
+  <div class="alert alert-success">{{ flash }}</div>
+{% endif %}
+{% if error %}
+  <div class="alert alert-error">{{ error }}</div>
+{% endif %}
+
+<div class="card">
+  <h2>Upload Confidential Document</h2>
+  <form method="post" action="/documents/upload" enctype="multipart/form-data">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <div class="grid-2">
+      <div class="form-group">
+        <label for="title">Document Title (optional)</label>
+        <input id="title" type="text" name="title" placeholder="e.g., Q4 Compensation Plan">
+      </div>
+      <div class="form-group">
+        <label for="file">File (max {{ max_upload_mb }} MB)</label>
+        <input id="file" type="file" name="file" required>
+      </div>
+    </div>
+    <button type="submit" class="btn">Upload Private Document</button>
+  </form>
+</div>
+
+<div class="card">
+  <div class="card-header">
+    <h2>Documents I Own ({{ owned|length }})</h2>
+  </div>
+  {% if owned %}
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Title</th>
+            <th>Filename</th>
+            <th>Size</th>
+            <th>Uploaded (UTC)</th>
+            <th>Actions</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for doc in owned %}
+            <tr>
+              <td>
+                <a href="/documents/{{ doc.id }}"><strong>{{ doc.title }}</strong></a>
+                <div><span class="mono muted">{{ doc.id }}</span></div>
+              </td>
+              <td>{{ doc.original_filename }}</td>
+              <td>{{ doc.size_bytes|format_bytes }}</td>
+              <td class="muted">{{ doc.created_at.strftime('%Y-%m-%d %H:%M') }}</td>
+              <td>
+                <a href="/documents/{{ doc.id }}" class="btn btn-sm">Open &amp; Share</a>
+                <a href="/documents/{{ doc.id }}/download" class="btn btn-secondary btn-sm">Download</a>
+              </td>
+            </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  {% else %}
+    <p class="muted">You haven't uploaded any documents yet.</p>
+  {% endif %}
+</div>
+
+<div class="card">
+  <div class="card-header">
+    <h2>Shared With Me ({{ shared|length }})</h2>
+  </div>
+  {% if shared %}
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Title</th>
+            <th>Owner</th>
+            <th>Permission</th>
+            <th>Size</th>
+            <th>Actions</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for item in shared %}
+            <tr>
+              <td>
+                <a href="/documents/{{ item.document.id }}"><strong>{{ item.document.title }}</strong></a>
+                <div class="muted">{{ item.document.original_filename }}</div>
+              </td>
+              <td>{{ item.owner.email }}</td>
+              <td>
+                {% if item.permission == 'download' %}
+                  <span class="badge badge-download">Can Download</span>
+                {% else %}
+                  <span class="badge badge-view">View Only</span>
+                {% endif %}
+              </td>
+              <td>{{ item.document.size_bytes|format_bytes }}</td>
+              <td>
+                <a href="/documents/{{ item.document.id }}" class="btn btn-sm">View</a>
+                {% if item.permission == 'download' %}
+                  <a href="/documents/{{ item.document.id }}/download" class="btn btn-secondary btn-sm">Download</a>
+                {% endif %}
+              </td>
+            </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  {% else %}
+    <p class="muted">No documents are currently shared with you.</p>
+  {% endif %}
+</div>
+{% endblock %}

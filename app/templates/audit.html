@@ -1,0 +1,89 @@
+{% extends "base.html" %}
+{% block title %}Audit Trail — TrustVault{% endblock %}
+{% block content %}
+<div class="card-header">
+  <div>
+    <h1>Tamper-Evident Audit Trail</h1>
+    <p class="muted">Append-only security ledger protected by SHA-256 hash chaining and database immutability triggers.</p>
+  </div>
+  <a href="/documents" class="btn btn-secondary">My Documents</a>
+</div>
+
+{% if chain_status.valid %}
+  <div class="alert alert-success">
+    <strong>Chain Integrity Verified:</strong> {{ chain_status.checked_entries }} / {{ chain_status.total_entries }} entries verified.
+    Head hash: <span class="mono">{{ chain_status.head_hash[:24] }}&hellip;</span>
+  </div>
+{% else %}
+  <div class="alert alert-error">
+    <strong>Integrity Failure at Seq #{{ chain_status.broken_seq }}:</strong> {{ chain_status.error }}
+  </div>
+{% endif %}
+
+<div class="card">
+  <form method="get" action="/audit" style="display: flex; gap: 12px; align-items: flex-end; flex-wrap: wrap;">
+    <div class="form-group" style="margin-bottom: 0; min-width: 260px; flex: 1;">
+      <label for="document_id">Filter by Owned Document</label>
+      <select id="document_id" name="document_id">
+        <option value="">All Visible Events</option>
+        {% for doc in owned_docs %}
+          <option value="{{ doc.id }}" {% if selected_document_id == doc.id %}selected{% endif %}>
+            {{ doc.title }}{% if doc.deleted_at %} (Deleted){% endif %}
+          </option>
+        {% endfor %}
+      </select>
+    </div>
+    <button type="submit" class="btn btn-secondary">Filter</button>
+  </form>
+</div>
+
+<div class="card">
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>Seq</th>
+          <th>Timestamp (UTC)</th>
+          <th>Actor</th>
+          <th>Action</th>
+          <th>Document</th>
+          <th>Target / Perm</th>
+          <th>IP</th>
+          <th>Entry Hash</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for entry in entries %}
+          <tr>
+            <td class="mono">#{{ entry.seq }}</td>
+            <td class="mono muted">{{ entry.created_at }}</td>
+            <td>{{ entry.actor_email }}</td>
+            <td>
+              {% if entry.action == 'ACCESS_DENIED' or entry.action == 'LOGIN_FAILED' %}
+                <span class="badge badge-danger">{{ entry.action }}</span>
+              {% elif entry.action == 'REVOKE' or entry.action == 'DELETE' %}
+                <span class="badge badge-view">{{ entry.action }}</span>
+              {% else %}
+                <span class="badge badge-info">{{ entry.action }}</span>
+              {% endif %}
+            </td>
+            <td>{{ entry.document_title or '-' }}</td>
+            <td>
+              {{ entry.target_email or '-' }}
+              {% if entry.permission %}
+                <span class="muted">({{ entry.permission }})</span>
+              {% endif %}
+            </td>
+            <td class="mono muted">{{ entry.ip_address or '-' }}</td>
+            <td class="mono muted" title="{{ entry.entry_hash }}">{{ entry.entry_hash[:14] }}&hellip;</td>
+          </tr>
+        {% else %}
+          <tr>
+            <td colspan="8" class="muted">No audit entries recorded yet.</td>
+          </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+{% endblock %}
