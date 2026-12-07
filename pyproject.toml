@@ -1,0 +1,10 @@
+[project]
+name = "trustvault"
+version = "1.0.0"
+description = "Secure document-sharing system with server-side enforcement and tamper-evident audit trail"
+requires-python = ">=3.11"
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+

@@ -42,7 +42,7 @@ async def save_uploaded_blob(
                 total_bytes += len(chunk)
                 if total_bytes > limit:
                     raise HTTPException(
-                        status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                        status_code=413,
                         detail=f"File exceeds maximum allowed size of {limit} bytes",
                     )
                 hasher.update(chunk)
@@ -77,3 +77,4 @@ def delete_blob(storage_key: str, storage_dir: Path | None = None) -> None:
     target = (root / storage_key).resolve()
     if target.parent == root and target.is_file():
         target.unlink(missing_ok=True)
+
