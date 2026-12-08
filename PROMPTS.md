@@ -20,7 +20,7 @@ The initial draft proposed a standard `audit_logs` table with `DateTime(timezone
 - Switched `documents` to soft-delete (`deleted_at`) and used `ON DELETE RESTRICT` on `audit_logs.document_id` plus a `document_title` snapshot so audit history survives document deletion.
 - Stored `audit_logs.created_at` as a canonical UTC ISO-8601 microsecond string (`YYYY-MM-DDTHH:MM:SS.ffffffZ`) so hash computation is byte-identical on SQLite and PostgreSQL.
 - Added an `audit_chain_head` singleton row, `prev_hash`/`entry_hash` SHA-256 chaining (`app/audit.py`), and Alembic-installed `BEFORE UPDATE` / `BEFORE DELETE` triggers in `alembic/versions/0001_initial_schema.py`.
-- **Commit:** [`0d9f303`](../../commit/0d9f303)
+- **Commit:** [`a8d1386`](../../commit/a8d1386)
 
 ---
 
@@ -39,7 +39,7 @@ The initial proposal stored the user's granted document permissions in the serve
 - Removed all permission caching; `app/authz.py:get_effective_permission` queries live `Document` and `DocumentShare` (`revoked_at IS NULL`) rows on every single request.
 - Updated `share_document` (`app/services.py`) to revoke any prior active share row and generate a brand-new `secrets.token_urlsafe(32)` `share_token` on every share or permission change, keeping revoked tokens permanently dead.
 - Added `Cache-Control: no-store, no-cache, must-revalidate, max-age=0, private` on all document content responses.
-- **Commit:** [`4484a6a`](../../commit/4484a6a)
+- **Commit:** [`495877b`](../../commit/495877b)
 
 ---
 
@@ -57,7 +57,7 @@ The first draft logged `VIEW` inside both `GET /documents/{id}` (HTML page) and 
 **What I did instead:**  
 - Moved `VIEW` audit logging exclusively into `prepare_view_response` (`/documents/{id}/view` and `/api/documents/{id}/view`) so both browser iframe loads and direct API calls record **exactly one** `VIEW` entry.
 - Updated `prepare_view_response` (`app/services.py`) to detect active web types (`.html`, `.htm`, `.xhtml`, `.svg`, `.xml`) and serve them as `text/plain; charset=utf-8` with `X-Content-Type-Options: nosniff` and `Content-Security-Policy: default-src 'none'; sandbox`.
-- **Commits:** [`4484a6a`](../../commit/4484a6a), [`df18eb1`](../../commit/df18eb1)
+- **Commits:** [`495877b`](../../commit/495877b), [`acb4ae6`](../../commit/acb4ae6)
 
 ---
 
@@ -75,7 +75,7 @@ The initial session check compared `session_row.expires_at <= datetime.now(timez
 **What I did instead:**  
 - Added `as_utc()` in `app/security.py` to normalize naive DB timestamps to UTC before comparing against `utcnow()`.
 - Updated `record_audit()` in `app/audit.py` to execute a row write (`UPDATE audit_chain_head SET last_seq = last_seq WHERE id = 1`) on SQLite to acquire an immediate write lock before computing `next_seq`, while using `SELECT ... FOR UPDATE` on PostgreSQL.
-- **Commit:** [`4484a6a`](../../commit/4484a6a)
+- **Commit:** [`495877b`](../../commit/495877b)
 
 ---
 
@@ -92,7 +92,7 @@ An automated security test or client calling `POST /api/auth/login` with cookies
 **What I did instead:**  
 - Kept strict per-session synchronizer `csrf_token` verification (`verify_csrf_for_form`) on all HTML form routes (`/documents/upload`, `/share`, `/revoke`, `/delete`, `/logout`).
 - Supported `Authorization: Bearer <token>` on `/api/*` and enforced `verify_same_origin_for_api` (`Sec-Fetch-Site != cross-site` and `Origin` host verification) alongside `SameSite=Lax` cookies for cookie-authenticated API calls.
-- **Commits:** [`4484a6a`](../../commit/4484a6a), [`2c06efa`](../../commit/2c06efa)
+- **Commits:** [`495877b`](../../commit/495877b), [`d00eb55`](../../commit/d00eb55)
 
 ---
 
@@ -109,4 +109,4 @@ The initial `tests/conftest.py` used `Base.metadata.create_all(bind=engine)` to 
 **What I did instead:**  
 - Updated `tests/conftest.py` to run `alembic.command.upgrade(alembic_cfg, "head")` against a fresh temporary SQLite database per test, ensuring the migration and its triggers are exercised on every test run.
 - Added `test_g5_audit_trail_completeness_immutability_and_tamper_detection` to assert that raw SQL `UPDATE`/`DELETE` raises `DatabaseError`, and that dropping the trigger + mutating a row is immediately caught by `verify_audit_chain`.
-- **Commit:** [`2c06efa`](../../commit/2c06efa)
+- **Commit:** [`d00eb55`](../../commit/d00eb55)
