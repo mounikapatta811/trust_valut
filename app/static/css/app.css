@@ -48,11 +48,11 @@ a:hover { text-decoration: underline; }
 .topbar-inner {
   max-width: 1120px;
   margin: 0 auto;
-  padding: 12px 20px;
+  padding: 12px 16px;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 16px;
+  gap: 12px;
   flex-wrap: wrap;
 }
 
@@ -79,8 +79,9 @@ a:hover { text-decoration: underline; }
 .nav-links {
   display: flex;
   align-items: center;
-  gap: 14px;
+  gap: 10px;
   flex-wrap: wrap;
+  max-width: 100%;
 }
 
 .nav-link {

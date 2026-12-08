@@ -5,9 +5,16 @@
   <h1>Create Account</h1>
   <p class="muted" style="margin-bottom: 16px;">New accounts start with standard user privileges.</p>
   {% if error %}
-    <div class="alert alert-error">{{ error }}</div>
+    <div class="alert alert-error">
+      {{ error }}
+      {% if already_exists %}
+        <div style="margin-top: 6px;">
+          <a href="/login?email={{ email|urlencode }}"><strong>Sign in with {{ email }} &rarr;</strong></a>
+        </div>
+      {% endif %}
+    </div>
   {% endif %}
-  <form method="post" action="/register">
+  <form method="post" action="/register" onsubmit="var b=this.querySelector('button[type=submit]'); b.disabled=true; b.textContent='Creating account...';">
     <div class="form-group">
       <label for="full_name">Full Name</label>
       <input id="full_name" type="text" name="full_name" value="{{ full_name }}" required minlength="2">

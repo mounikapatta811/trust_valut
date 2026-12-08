@@ -7,7 +7,7 @@
   {% if error %}
     <div class="alert alert-error">{{ error }}</div>
   {% endif %}
-  <form method="post" action="/login">
+  <form method="post" action="/login" onsubmit="var b=this.querySelector('button[type=submit]'); b.disabled=true; b.textContent='Signing in...';">
     <input type="hidden" name="next" value="{{ next }}">
     <div class="form-group">
       <label for="email">Email</label>

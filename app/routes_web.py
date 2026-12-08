@@ -81,7 +81,12 @@ def register_submit(
         return templates.TemplateResponse(
             request,
             "register.html",
-            {"error": exc.detail, "email": email, "full_name": full_name},
+            {
+                "error": exc.detail,
+                "email": email,
+                "full_name": full_name,
+                "already_exists": exc.status_code == status.HTTP_409_CONFLICT,
+            },
             status_code=exc.status_code,
         )
 
@@ -102,11 +107,12 @@ def register_submit(
 def login_page(
     request: Request,
     next: str | None = Query(default=None),
+    email: str | None = Query(default=None),
     auth: AuthContext | None = Depends(get_optional_auth),
 ):
     if auth is not None:
         return RedirectResponse(url=_safe_next_url(next), status_code=status.HTTP_303_SEE_OTHER)
-    return templates.TemplateResponse(request, "login.html", {"error": None, "email": "", "next": next or ""})
+    return templates.TemplateResponse(request, "login.html", {"error": None, "email": email or "", "next": next or ""})
 
 
 @router.post("/login", response_class=HTMLResponse)
