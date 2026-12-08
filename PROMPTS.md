@@ -110,3 +110,21 @@ The initial `tests/conftest.py` used `Base.metadata.create_all(bind=engine)` to 
 - Updated `tests/conftest.py` to run `alembic.command.upgrade(alembic_cfg, "head")` against a fresh temporary SQLite database per test, ensuring the migration and its triggers are exercised on every test run.
 - Added `test_g5_audit_trail_completeness_immutability_and_tamper_detection` to assert that raw SQL `UPDATE`/`DELETE` raises `DatabaseError`, and that dropping the trigger + mutating a row is immediately caught by `verify_audit_chain`.
 - **Commit:** [`d00eb55`](../../commit/d00eb55)
+
+---
+
+## Entry 7 — 2026-12-08 — Migrating to MongoDB Atlas, GridFS, and Optimistic CAS Audit Chaining
+**Prompt / Goal:**  
+Switch the database backend from PostgreSQL/SQLite to **MongoDB Atlas** (`pymongo`) without losing G1–G5 guarantees, persistent file storage on Render Free Tier, or offline testability.
+
+**What the AI produced first:**  
+A naive MongoDB conversion stored uploaded files only on local disk (`./storage/blobs`) and incremented `audit_logs.seq` using `count_documents({}) + 1`.
+
+**What was wrong with it:**  
+1. **Ephemeral file loss on Render Free Tier:** Storing uploaded files on local container disk loses blobs whenever the free dyno sleeps or redeploys, while MongoDB document metadata remains.
+2. **Sequence race condition (`G5`):** `count_documents({}) + 1` is non-atomic under concurrent requests and breaks if two entries write simultaneously.
+
+**What I did instead:**  
+- Implemented **MongoDB GridFS** (`document_blobs` bucket in `app/storage.py`) when `STORAGE_BACKEND=gridfs`, persisting file bytes directly inside MongoDB Atlas alongside metadata (with automatic isolated disk fallback for `mongomock` tests).
+- Replaced `count_documents` with an optimistic Compare-And-Swap (`update_one({"_id": "head", "last_seq": current_seq, "last_hash": prev_hash}, ...)`) on `audit_chain_head` paired with a unique `seq` index (`app/migrations.py`, `app/audit.py`).
+- Verified all 11 security & integration tests pass against `mongomock` + `run_migrations`.

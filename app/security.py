@@ -5,30 +5,20 @@ import hmac
 import os
 import re
 import secrets
-from datetime import datetime, timedelta, timezone
+from datetime import timedelta
+from typing import Any
 from urllib.parse import quote
 
 from argon2 import PasswordHasher
 from argon2.exceptions import InvalidHashError, VerificationError, VerifyMismatchError
 from fastapi import HTTPException, Request, status
-from sqlalchemy import select
-from sqlalchemy.orm import Session
+from pymongo.database import Database
 
 from app.config import settings
-from app.models import User, UserSession
+from app.models import User, UserSession, as_utc, new_uuid, utcnow
 
 SESSION_COOKIE_NAME = "tv_session"
 _ph = PasswordHasher()
-
-
-def utcnow() -> datetime:
-    return datetime.now(timezone.utc)
-
-
-def as_utc(dt: datetime) -> datetime:
-    if dt.tzinfo is None:
-        return dt.replace(tzinfo=timezone.utc)
-    return dt.astimezone(timezone.utc)
 
 
 def hash_password(password: str) -> str:
@@ -56,28 +46,29 @@ def client_ip(request: Request) -> str | None:
 
 
 def create_server_session(
-    db: Session,
+    db: Database[dict[str, Any]],
     user: User,
     request: Request,
 ) -> tuple[str, UserSession]:
     raw_token = secrets.token_urlsafe(32)
     csrf_token = secrets.token_urlsafe(24)
     now = utcnow()
-    session_row = UserSession(
-        token_hash=hash_token(raw_token),
-        csrf_token=csrf_token,
-        user_id=user.id,
-        created_at=now,
-        expires_at=now + timedelta(hours=settings.session_ttl_hours),
-        ip_address=client_ip(request),
-        user_agent=(request.headers.get("user-agent") or "")[:512] or None,
-    )
-    db.add(session_row)
-    db.flush()
-    return raw_token, session_row
+    session_doc = {
+        "_id": new_uuid(),
+        "token_hash": hash_token(raw_token),
+        "csrf_token": csrf_token,
+        "user_id": user.id,
+        "created_at": now,
+        "expires_at": now + timedelta(hours=settings.session_ttl_hours),
+        "revoked_at": None,
+        "ip_address": client_ip(request),
+        "user_agent": (request.headers.get("user-agent") or "")[:512] or None,
+    }
+    db["sessions"].insert_one(session_doc)
+    return raw_token, UserSession.from_doc(session_doc)
 
 
-def resolve_session_from_request(request: Request, db: Session) -> UserSession | None:
+def resolve_session_from_request(request: Request, db: Database[dict[str, Any]]) -> UserSession | None:
     raw_token: str | None = None
     auth_header = request.headers.get("authorization", "")
     if auth_header.lower().startswith("bearer "):
@@ -88,18 +79,14 @@ def resolve_session_from_request(request: Request, db: Session) -> UserSession |
         return None
 
     token_digest = hash_token(raw_token)
-    session_row = db.execute(
-        select(UserSession).where(
-            UserSession.token_hash == token_digest,
-            UserSession.revoked_at.is_(None),
-        )
-    ).scalar_one_or_none()
-    if session_row is None:
+    doc = db["sessions"].find_one({"token_hash": token_digest, "revoked_at": None})
+    if doc is None:
         return None
 
-    if as_utc(session_row.expires_at) <= utcnow():
+    session_obj = UserSession.from_doc(doc)
+    if as_utc(session_obj.expires_at) <= utcnow():
         return None
-    return session_row
+    return session_obj
 
 
 def verify_csrf_for_form(request: Request, session_row: UserSession, submitted_csrf: str | None) -> None:

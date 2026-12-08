@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+from typing import Any
+
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, Response, UploadFile, status
 from pydantic import BaseModel
-from sqlalchemy.orm import Session
+from pymongo.database import Database
 
 from app.audit import verify_audit_chain
-from app.authz import get_active_document_or_404, get_effective_permission, require_can_manage
+from app.authz import get_active_document_or_404, get_effective_permission
 from app.config import settings
 from app.database import get_db
 from app.deps import AuthContext, require_api_auth
@@ -84,12 +86,17 @@ def _serialize_audit(entry) -> dict:
 
 
 @router.get("/health")
-def healthcheck():
-    return {"status": "ok", "app": settings.app_name}
+def healthcheck(db: Database[dict[str, Any]] = Depends(get_db)):
+    db.command("ping")
+    return {"status": "ok", "app": settings.app_name, "database": "mongodb"}
 
 
 @router.post("/auth/register", status_code=status.HTTP_201_CREATED)
-def api_register(payload: RegisterRequest, request: Request, db: Session = Depends(get_db)):
+def api_register(
+    payload: RegisterRequest,
+    request: Request,
+    db: Database[dict[str, Any]] = Depends(get_db),
+):
     user = register_user(
         db,
         email=payload.email,
@@ -106,7 +113,12 @@ def api_register(payload: RegisterRequest, request: Request, db: Session = Depen
 
 
 @router.post("/auth/login")
-def api_login(payload: LoginRequest, request: Request, response: Response, db: Session = Depends(get_db)):
+def api_login(
+    payload: LoginRequest,
+    request: Request,
+    response: Response,
+    db: Database[dict[str, Any]] = Depends(get_db),
+):
     user, raw_token, session_row = authenticate_user(
         db,
         request,
@@ -140,7 +152,7 @@ def api_logout(
     request: Request,
     response: Response,
     auth: AuthContext = Depends(require_api_auth),
-    db: Session = Depends(get_db),
+    db: Database[dict[str, Any]] = Depends(get_db),
 ):
     verify_same_origin_for_api(request)
     logout_session(db, auth.session, auth.user, request)
@@ -159,7 +171,10 @@ def api_me(auth: AuthContext = Depends(require_api_auth)):
 
 
 @router.get("/documents")
-def api_list_documents(auth: AuthContext = Depends(require_api_auth), db: Session = Depends(get_db)):
+def api_list_documents(
+    auth: AuthContext = Depends(require_api_auth),
+    db: Database[dict[str, Any]] = Depends(get_db),
+):
     data = list_user_documents(db, auth.user)
     return {
         "owned": [_serialize_doc(d, "owner") for d in data["owned"]],
@@ -180,7 +195,7 @@ async def api_upload_document(
     file: UploadFile = File(...),
     title: str | None = Form(default=None),
     auth: AuthContext = Depends(require_api_auth),
-    db: Session = Depends(get_db),
+    db: Database[dict[str, Any]] = Depends(get_db),
 ):
     verify_same_origin_for_api(request)
     doc = await upload_document(
@@ -197,7 +212,7 @@ async def api_upload_document(
 def api_get_document(
     document_id: str,
     auth: AuthContext = Depends(require_api_auth),
-    db: Session = Depends(get_db),
+    db: Database[dict[str, Any]] = Depends(get_db),
 ):
     doc = get_active_document_or_404(db, document_id)
     perm = get_effective_permission(db, auth.user, doc)
@@ -210,7 +225,7 @@ def api_get_document(
             {
                 "id": s.id,
                 "shared_with_user_id": s.shared_with_user_id,
-                "shared_with_email": s.shared_with_user.email,
+                "shared_with_email": s.shared_with_user.email if s.shared_with_user else "unknown",
                 "permission": s.permission,
                 "share_token": s.share_token,
                 "created_at": s.created_at.isoformat(),
@@ -225,7 +240,7 @@ def api_view_document(
     document_id: str,
     request: Request,
     auth: AuthContext = Depends(require_api_auth),
-    db: Session = Depends(get_db),
+    db: Database[dict[str, Any]] = Depends(get_db),
 ):
     return prepare_view_response(
         db,
@@ -240,7 +255,7 @@ def api_download_document(
     document_id: str,
     request: Request,
     auth: AuthContext = Depends(require_api_auth),
-    db: Session = Depends(get_db),
+    db: Database[dict[str, Any]] = Depends(get_db),
 ):
     return prepare_download_response(
         db,
@@ -256,7 +271,7 @@ def api_share_document(
     payload: ShareRequest,
     request: Request,
     auth: AuthContext = Depends(require_api_auth),
-    db: Session = Depends(get_db),
+    db: Database[dict[str, Any]] = Depends(get_db),
 ):
     verify_same_origin_for_api(request)
     share = share_document(
@@ -283,7 +298,7 @@ def api_revoke_share(
     payload: RevokeRequest,
     request: Request,
     auth: AuthContext = Depends(require_api_auth),
-    db: Session = Depends(get_db),
+    db: Database[dict[str, Any]] = Depends(get_db),
 ):
     verify_same_origin_for_api(request)
     count = revoke_share(
@@ -301,7 +316,7 @@ def api_delete_document(
     document_id: str,
     request: Request,
     auth: AuthContext = Depends(require_api_auth),
-    db: Session = Depends(get_db),
+    db: Database[dict[str, Any]] = Depends(get_db),
 ):
     verify_same_origin_for_api(request)
     doc = soft_delete_document(
@@ -318,9 +333,9 @@ def api_access_via_share_token(
     share_token: str,
     request: Request,
     auth: AuthContext = Depends(require_api_auth),
-    db: Session = Depends(get_db),
+    db: Database[dict[str, Any]] = Depends(get_db),
 ):
-    doc, share = resolve_share_token_for_user(db, share_token, auth.user, ip=client_ip(request))
+    doc, _ = resolve_share_token_for_user(db, share_token, auth.user, ip=client_ip(request))
     return prepare_view_response(
         db,
         user=auth.user,
@@ -334,9 +349,9 @@ def api_download_via_share_token(
     share_token: str,
     request: Request,
     auth: AuthContext = Depends(require_api_auth),
-    db: Session = Depends(get_db),
+    db: Database[dict[str, Any]] = Depends(get_db),
 ):
-    doc, share = resolve_share_token_for_user(db, share_token, auth.user, ip=client_ip(request))
+    doc, _ = resolve_share_token_for_user(db, share_token, auth.user, ip=client_ip(request))
     return prepare_download_response(
         db,
         user=auth.user,
@@ -350,7 +365,7 @@ def api_list_audit(
     document_id: str | None = Query(default=None),
     limit: int = Query(default=200, ge=1, le=1000),
     auth: AuthContext = Depends(require_api_auth),
-    db: Session = Depends(get_db),
+    db: Database[dict[str, Any]] = Depends(get_db),
 ):
     entries = list_audit_logs_for_user(db, auth.user, document_id=document_id, limit=limit)
     return {"entries": [_serialize_audit(e) for e in entries]}
@@ -359,7 +374,7 @@ def api_list_audit(
 @router.get("/audit/verify")
 def api_verify_audit_chain(
     auth: AuthContext = Depends(require_api_auth),
-    db: Session = Depends(get_db),
+    db: Database[dict[str, Any]] = Depends(get_db),
 ):
     return verify_audit_chain(db)
 

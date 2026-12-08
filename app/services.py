@@ -6,33 +6,31 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import HTTPException, Request, UploadFile, status
-from fastapi.responses import FileResponse, Response
-from sqlalchemy import or_, select
-from sqlalchemy.orm import Session, joinedload
+from fastapi.responses import Response
+from pymongo import DESCENDING
+from pymongo.database import Database
+from pymongo.errors import DuplicateKeyError
 
 from app.audit import record_audit
 from app.authz import (
     PERM_ADMIN,
-    PERM_OWNER,
     VALID_SHARE_PERMISSIONS,
     get_active_document_or_404,
-    get_effective_permission,
     require_can_download,
     require_can_manage,
     require_can_view,
     require_can_view_audit,
 )
-from app.models import AuditLog, Document, DocumentShare, User, UserSession
+from app.models import AuditLog, Document, DocumentShare, User, UserSession, new_uuid, utcnow
 from app.security import (
     client_ip,
     content_disposition_header,
     create_server_session,
     hash_password,
     sanitize_filename,
-    utcnow,
     verify_password,
 )
-from app.storage import delete_blob, resolve_blob_path, save_uploaded_blob
+from app.storage import delete_blob, read_blob_bytes, save_uploaded_blob
 
 SAFE_INLINE_IMAGE_TYPES = {"image/png", "image/jpeg", "image/gif", "image/webp"}
 SAFE_INLINE_TEXT_EXTS = {
@@ -59,7 +57,7 @@ def normalize_email(email: str) -> str:
 
 
 def register_user(
-    db: Session,
+    db: Database[dict[str, Any]],
     *,
     email: str,
     full_name: str,
@@ -75,19 +73,23 @@ def register_user(
     if len(password) < 8:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Password must be at least 8 characters")
 
-    existing = db.execute(select(User).where(User.email == clean_email)).scalar_one_or_none()
-    if existing is not None:
+    if db["users"].find_one({"email": clean_email}) is not None:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="An account with this email already exists")
 
-    user = User(
-        email=clean_email,
-        full_name=clean_name[:120],
-        password_hash=hash_password(password),
-        role="user",  # Never trust client-supplied role
-    )
-    db.add(user)
-    db.flush()
+    user_doc = {
+        "_id": new_uuid(),
+        "email": clean_email,
+        "full_name": clean_name[:120],
+        "password_hash": hash_password(password),
+        "role": "user",  # Never trust client-supplied role
+        "created_at": utcnow(),
+    }
+    try:
+        db["users"].insert_one(user_doc)
+    except DuplicateKeyError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="An account with this email already exists") from exc
 
+    user = User.from_doc(user_doc)
     record_audit(
         db,
         actor_id=user.id,
@@ -96,13 +98,11 @@ def register_user(
         ip_address=ip,
         details={"role": user.role},
     )
-    db.commit()
-    db.refresh(user)
     return user
 
 
 def authenticate_user(
-    db: Session,
+    db: Database[dict[str, Any]],
     request: Request,
     *,
     email: str,
@@ -110,7 +110,8 @@ def authenticate_user(
 ) -> tuple[User, str, UserSession]:
     clean_email = normalize_email(email)
     ip = client_ip(request)
-    user = db.execute(select(User).where(User.email == clean_email)).scalar_one_or_none()
+    raw_user = db["users"].find_one({"email": clean_email})
+    user = User.from_doc(raw_user) if raw_user is not None else None
 
     if user is None or not verify_password(password, user.password_hash):
         record_audit(
@@ -120,7 +121,6 @@ def authenticate_user(
             action="LOGIN_FAILED",
             ip_address=ip,
         )
-        db.commit()
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid email or password")
 
     raw_token, session_row = create_server_session(db, user, request)
@@ -132,12 +132,16 @@ def authenticate_user(
         ip_address=ip,
         details={"session_id": session_row.id},
     )
-    db.commit()
     return user, raw_token, session_row
 
 
-def logout_session(db: Session, session_row: UserSession, user: User, request: Request) -> None:
-    session_row.revoked_at = utcnow()
+def logout_session(
+    db: Database[dict[str, Any]],
+    session_row: UserSession,
+    user: User,
+    request: Request,
+) -> None:
+    db["sessions"].update_one({"_id": session_row.id}, {"$set": {"revoked_at": utcnow()}})
     record_audit(
         db,
         actor_id=user.id,
@@ -146,11 +150,10 @@ def logout_session(db: Session, session_row: UserSession, user: User, request: R
         ip_address=client_ip(request),
         details={"session_id": session_row.id},
     )
-    db.commit()
 
 
 async def upload_document(
-    db: Session,
+    db: Database[dict[str, Any]],
     *,
     owner: User,
     file: UploadFile,
@@ -163,19 +166,22 @@ async def upload_document(
     guessed_type, _ = mimetypes.guess_type(safe_filename)
     content_type = (file.content_type or guessed_type or "application/octet-stream").split(";")[0].strip().lower()
 
-    storage_key, size_bytes, sha256_digest = await save_uploaded_blob(file, storage_dir=storage_dir)
+    storage_key, size_bytes, sha256_digest = await save_uploaded_blob(file, db=db, storage_dir=storage_dir)
 
-    doc = Document(
-        owner_id=owner.id,
-        title=doc_title[:255],
-        original_filename=safe_filename,
-        storage_key=storage_key,
-        content_type=content_type[:128],
-        size_bytes=size_bytes,
-        sha256_digest=sha256_digest,
-    )
-    db.add(doc)
-    db.flush()
+    doc_raw = {
+        "_id": new_uuid(),
+        "owner_id": owner.id,
+        "title": doc_title[:255],
+        "original_filename": safe_filename,
+        "storage_key": storage_key,
+        "content_type": content_type[:128],
+        "size_bytes": size_bytes,
+        "sha256_digest": sha256_digest,
+        "created_at": utcnow(),
+        "deleted_at": None,
+    }
+    db["documents"].insert_one(doc_raw)
+    doc = Document.from_doc(doc_raw)
 
     record_audit(
         db,
@@ -191,13 +197,11 @@ async def upload_document(
             "sha256": doc.sha256_digest,
         },
     )
-    db.commit()
-    db.refresh(doc)
     return doc
 
 
 def share_document(
-    db: Session,
+    db: Database[dict[str, Any]],
     *,
     actor: User,
     document_id: str,
@@ -219,7 +223,6 @@ def share_document(
             ip_address=ip,
             details={"attempted_action": "SHARE"},
         )
-        db.commit()
         raise
 
     clean_perm = permission.strip().lower()
@@ -230,34 +233,38 @@ def share_document(
         )
 
     clean_target_email = normalize_email(target_email)
-    target_user = db.execute(select(User).where(User.email == clean_target_email)).scalar_one_or_none()
-    if target_user is None:
+    target_raw = db["users"].find_one({"email": clean_target_email})
+    if target_raw is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Target user not found")
+    target_user = User.from_doc(target_raw)
+
     if target_user.id == doc.owner_id:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Cannot share document with its own owner")
 
     now = utcnow()
     # Revoke any prior active share for this user so every permission change rotates the share token
-    existing_active = db.execute(
-        select(DocumentShare).where(
-            DocumentShare.document_id == doc.id,
-            DocumentShare.shared_with_user_id == target_user.id,
-            DocumentShare.revoked_at.is_(None),
-        )
-    ).scalars().all()
-    for prev in existing_active:
-        prev.revoked_at = now
-        prev.revoked_by_user_id = actor.id
-
-    share = DocumentShare(
-        document_id=doc.id,
-        shared_with_user_id=target_user.id,
-        granted_by_user_id=actor.id,
-        permission=clean_perm,
-        share_token=secrets.token_urlsafe(32),
+    db["document_shares"].update_many(
+        {
+            "document_id": doc.id,
+            "shared_with_user_id": target_user.id,
+            "revoked_at": None,
+        },
+        {"$set": {"revoked_at": now, "revoked_by_user_id": actor.id}},
     )
-    db.add(share)
-    db.flush()
+
+    share_raw = {
+        "_id": new_uuid(),
+        "document_id": doc.id,
+        "shared_with_user_id": target_user.id,
+        "granted_by_user_id": actor.id,
+        "permission": clean_perm,
+        "share_token": secrets.token_urlsafe(32),
+        "created_at": now,
+        "revoked_at": None,
+        "revoked_by_user_id": None,
+    }
+    db["document_shares"].insert_one(share_raw)
+    share = DocumentShare.from_doc(share_raw, shared_with_user=target_user, document=doc)
 
     record_audit(
         db,
@@ -272,13 +279,11 @@ def share_document(
         ip_address=ip,
         details={"share_id": share.id},
     )
-    db.commit()
-    db.refresh(share)
     return share
 
 
 def revoke_share(
-    db: Session,
+    db: Database[dict[str, Any]],
     *,
     actor: User,
     document_id: str,
@@ -300,27 +305,32 @@ def revoke_share(
             ip_address=ip,
             details={"attempted_action": "REVOKE"},
         )
-        db.commit()
         raise
 
-    active_shares = db.execute(
-        select(DocumentShare)
-        .options(joinedload(DocumentShare.shared_with_user))
-        .where(
-            DocumentShare.document_id == doc.id,
-            DocumentShare.shared_with_user_id == target_user_id,
-            DocumentShare.revoked_at.is_(None),
+    active_shares = list(
+        db["document_shares"].find(
+            {
+                "document_id": doc.id,
+                "shared_with_user_id": target_user_id,
+                "revoked_at": None,
+            }
         )
-    ).scalars().all()
-
+    )
     if not active_shares:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="No active share found for that user")
 
+    target_raw = db["users"].find_one({"_id": target_user_id})
+    target_email = str(target_raw["email"]) if target_raw else "unknown"
+
     now = utcnow()
-    target_email = active_shares[0].shared_with_user.email
-    for share in active_shares:
-        share.revoked_at = now
-        share.revoked_by_user_id = actor.id
+    res = db["document_shares"].update_many(
+        {
+            "document_id": doc.id,
+            "shared_with_user_id": target_user_id,
+            "revoked_at": None,
+        },
+        {"$set": {"revoked_at": now, "revoked_by_user_id": actor.id}},
+    )
 
     record_audit(
         db,
@@ -332,14 +342,13 @@ def revoke_share(
         target_user_id=target_user_id,
         target_email=target_email,
         ip_address=ip,
-        details={"revoked_share_count": len(active_shares)},
+        details={"revoked_share_count": res.modified_count},
     )
-    db.commit()
-    return len(active_shares)
+    return int(res.modified_count)
 
 
 def soft_delete_document(
-    db: Session,
+    db: Database[dict[str, Any]],
     *,
     actor: User,
     document_id: str,
@@ -360,18 +369,15 @@ def soft_delete_document(
             ip_address=ip,
             details={"attempted_action": "DELETE"},
         )
-        db.commit()
         raise
 
     now = utcnow()
+    db["documents"].update_one({"_id": doc.id}, {"$set": {"deleted_at": now}})
+    db["document_shares"].update_many(
+        {"document_id": doc.id, "revoked_at": None},
+        {"$set": {"revoked_at": now, "revoked_by_user_id": actor.id}},
+    )
     doc.deleted_at = now
-    # Revoke any active shares immediately on delete
-    active_shares = db.execute(
-        select(DocumentShare).where(DocumentShare.document_id == doc.id, DocumentShare.revoked_at.is_(None))
-    ).scalars().all()
-    for share in active_shares:
-        share.revoked_at = now
-        share.revoked_by_user_id = actor.id
 
     record_audit(
         db,
@@ -383,90 +389,96 @@ def soft_delete_document(
         ip_address=ip,
         details={"filename": doc.original_filename},
     )
-    db.commit()
-    delete_blob(doc.storage_key, storage_dir=storage_dir)
+    delete_blob(doc.storage_key, db=db, storage_dir=storage_dir)
     return doc
 
 
-def list_user_documents(db: Session, user: User) -> dict[str, Any]:
-    owned = db.execute(
-        select(Document)
-        .where(Document.owner_id == user.id, Document.deleted_at.is_(None))
-        .order_by(Document.created_at.desc())
-    ).scalars().all()
+def list_user_documents(db: Database[dict[str, Any]], user: User) -> dict[str, Any]:
+    owned_raw = list(
+        db["documents"].find({"owner_id": user.id, "deleted_at": None}).sort("created_at", DESCENDING)
+    )
+    owned = [Document.from_doc(d) for d in owned_raw]
 
-    shared_rows = db.execute(
-        select(DocumentShare, Document, User)
-        .join(Document, DocumentShare.document_id == Document.id)
-        .join(User, Document.owner_id == User.id)
-        .where(
-            DocumentShare.shared_with_user_id == user.id,
-            DocumentShare.revoked_at.is_(None),
-            Document.deleted_at.is_(None),
-            Document.owner_id != user.id,
+    active_shares = list(
+        db["document_shares"]
+        .find({"shared_with_user_id": user.id, "revoked_at": None})
+        .sort("created_at", DESCENDING)
+    )
+
+    shared: list[dict[str, Any]] = []
+    for share_raw in active_shares:
+        doc_raw = db["documents"].find_one({"_id": share_raw["document_id"], "deleted_at": None})
+        if doc_raw is None or doc_raw["owner_id"] == user.id:
+            continue
+        owner_raw = db["users"].find_one({"_id": doc_raw["owner_id"]})
+        if owner_raw is None:
+            continue
+        doc = Document.from_doc(doc_raw)
+        owner = User.from_doc(owner_raw)
+        share = DocumentShare.from_doc(share_raw, shared_with_user=user, document=doc)
+        shared.append(
+            {
+                "document": doc,
+                "share": share,
+                "owner": owner,
+                "permission": share.permission,
+            }
         )
-        .order_by(DocumentShare.created_at.desc())
-    ).all()
-
-    shared = [
-        {
-            "document": doc,
-            "share": share,
-            "owner": owner,
-            "permission": share.permission,
-        }
-        for share, doc, owner in shared_rows
-    ]
     return {"owned": owned, "shared": shared}
 
 
-def get_document_shares(db: Session, doc: Document) -> list[DocumentShare]:
-    return (
-        db.execute(
-            select(DocumentShare)
-            .options(joinedload(DocumentShare.shared_with_user))
-            .where(DocumentShare.document_id == doc.id, DocumentShare.revoked_at.is_(None))
-            .order_by(DocumentShare.created_at.desc())
-        )
-        .scalars()
-        .all()
+def get_document_shares(db: Database[dict[str, Any]], doc: Document) -> list[DocumentShare]:
+    shares_raw = list(
+        db["document_shares"]
+        .find({"document_id": doc.id, "revoked_at": None})
+        .sort("created_at", DESCENDING)
     )
+    result: list[DocumentShare] = []
+    for share_raw in shares_raw:
+        recipient_raw = db["users"].find_one({"_id": share_raw["shared_with_user_id"]})
+        recipient = User.from_doc(recipient_raw) if recipient_raw else None
+        result.append(DocumentShare.from_doc(share_raw, shared_with_user=recipient, document=doc))
+    return result
 
 
-def resolve_share_token_for_user(db: Session, share_token: str, user: User, ip: str | None = None) -> tuple[Document, DocumentShare]:
-    share = db.execute(
-        select(DocumentShare)
-        .options(joinedload(DocumentShare.document))
-        .where(DocumentShare.share_token == share_token)
-    ).scalar_one_or_none()
-
-    if share is None or share.document is None or share.document.deleted_at is not None:
+def resolve_share_token_for_user(
+    db: Database[dict[str, Any]],
+    share_token: str,
+    user: User,
+    ip: str | None = None,
+) -> tuple[Document, DocumentShare]:
+    share_raw = db["document_shares"].find_one({"share_token": share_token})
+    if share_raw is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Share link not found")
 
-    if share.shared_with_user_id != user.id or share.revoked_at is not None:
+    doc_raw = db["documents"].find_one({"_id": share_raw["document_id"], "deleted_at": None})
+    if doc_raw is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Share link not found")
+    doc = Document.from_doc(doc_raw)
+
+    if share_raw["shared_with_user_id"] != user.id or share_raw.get("revoked_at") is not None:
         record_audit(
             db,
             actor_id=user.id,
             actor_email=user.email,
             action="ACCESS_DENIED",
-            document_id=share.document.id,
-            document_title=share.document.title,
+            document_id=doc.id,
+            document_title=doc.title,
             ip_address=ip,
             details={
                 "attempted_action": "SHARE_LINK",
-                "revoked": share.revoked_at is not None,
+                "revoked": share_raw.get("revoked_at") is not None,
             },
         )
-        db.commit()
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Access denied: this share link is revoked or not assigned to your account",
         )
-    return share.document, share
+    return doc, DocumentShare.from_doc(share_raw, shared_with_user=user, document=doc)
 
 
 def prepare_view_response(
-    db: Session,
+    db: Database[dict[str, Any]],
     *,
     user: User,
     document_id: str,
@@ -487,10 +499,9 @@ def prepare_view_response(
             ip_address=ip,
             details={"attempted_action": "VIEW"},
         )
-        db.commit()
         raise
 
-    blob_path = resolve_blob_path(doc.storage_key, storage_dir=storage_dir)
+    raw_bytes = read_blob_bytes(doc.storage_key, db=db, storage_dir=storage_dir)
     record_audit(
         db,
         actor_id=user.id,
@@ -501,7 +512,6 @@ def prepare_view_response(
         permission=perm,
         ip_address=ip,
     )
-    db.commit()
 
     ext = Path(doc.original_filename).suffix.lower()
     headers = {
@@ -511,28 +521,23 @@ def prepare_view_response(
         "Content-Disposition": content_disposition_header("inline", doc.original_filename),
     }
 
-    # Neutralize active HTML/SVG/XML uploads so they can never execute scripts in our origin
     if ext in ACTIVE_HTML_OR_SVG_EXTS or doc.content_type in ("text/html", "image/svg+xml", "application/xhtml+xml"):
-        raw = blob_path.read_bytes()[:524288]
-        text_preview = raw.decode("utf-8", errors="replace")
+        text_preview = raw_bytes[:524288].decode("utf-8", errors="replace")
         headers["Content-Security-Policy"] = "default-src 'none'; sandbox"
         return Response(content=text_preview, media_type="text/plain; charset=utf-8", headers=headers)
 
     if ext in SAFE_INLINE_TEXT_EXTS or doc.content_type.startswith("text/") or doc.content_type == "application/json":
-        raw = blob_path.read_bytes()[:1_048_576]
-        text_preview = raw.decode("utf-8", errors="replace")
+        text_preview = raw_bytes[:1_048_576].decode("utf-8", errors="replace")
         headers["Content-Security-Policy"] = "default-src 'none'; sandbox"
         return Response(content=text_preview, media_type="text/plain; charset=utf-8", headers=headers)
 
     if doc.content_type == "application/pdf" or ext == ".pdf":
-        return FileResponse(path=str(blob_path), media_type="application/pdf", headers=headers)
+        return Response(content=raw_bytes, media_type="application/pdf", headers=headers)
 
     if doc.content_type in SAFE_INLINE_IMAGE_TYPES:
         headers["Content-Security-Policy"] = "default-src 'none'; sandbox"
-        return FileResponse(path=str(blob_path), media_type=doc.content_type, headers=headers)
+        return Response(content=raw_bytes, media_type=doc.content_type, headers=headers)
 
-    # For binary/office archives, serve a safe metadata summary in view mode so view-only users
-    # cannot pull the raw binary attachment through /view.
     summary = (
         f"TrustVault Safe Preview\n"
         f"Title: {doc.title}\n"
@@ -548,13 +553,13 @@ def prepare_view_response(
 
 
 def prepare_download_response(
-    db: Session,
+    db: Database[dict[str, Any]],
     *,
     user: User,
     document_id: str,
     ip: str | None = None,
     storage_dir: Path | None = None,
-) -> FileResponse:
+) -> Response:
     doc = get_active_document_or_404(db, document_id)
     try:
         perm = require_can_download(db, user, doc)
@@ -569,10 +574,9 @@ def prepare_download_response(
             ip_address=ip,
             details={"attempted_action": "DOWNLOAD"},
         )
-        db.commit()
         raise
 
-    blob_path = resolve_blob_path(doc.storage_key, storage_dir=storage_dir)
+    raw_bytes = read_blob_bytes(doc.storage_key, db=db, storage_dir=storage_dir)
     record_audit(
         db,
         actor_id=user.id,
@@ -583,7 +587,6 @@ def prepare_download_response(
         permission=perm,
         ip_address=ip,
     )
-    db.commit()
 
     headers = {
         "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0, private",
@@ -591,44 +594,35 @@ def prepare_download_response(
         "X-Content-Type-Options": "nosniff",
         "Content-Disposition": content_disposition_header("attachment", doc.original_filename),
     }
-    return FileResponse(path=str(blob_path), media_type="application/octet-stream", headers=headers)
+    return Response(content=raw_bytes, media_type="application/octet-stream", headers=headers)
 
 
 def list_audit_logs_for_user(
-    db: Session,
+    db: Database[dict[str, Any]],
     user: User,
     *,
     document_id: str | None = None,
     limit: int = 200,
 ) -> list[AuditLog]:
     if document_id:
-        doc = db.execute(select(Document).where(Document.id == document_id)).scalar_one_or_none()
-        if doc is None:
+        doc_raw = db["documents"].find_one({"_id": document_id})
+        if doc_raw is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Document not found")
+        doc = Document.from_doc(doc_raw)
         require_can_view_audit(db, user, doc)
-        stmt = (
-            select(AuditLog)
-            .where(AuditLog.document_id == document_id)
-            .order_by(AuditLog.seq.desc())
-            .limit(limit)
-        )
-        return db.execute(stmt).scalars().all()
+        rows = list(db["audit_logs"].find({"document_id": document_id}).sort("seq", DESCENDING).limit(limit))
+        return [AuditLog.from_doc(r) for r in rows]
 
     if user.role == PERM_ADMIN:
-        stmt = select(AuditLog).order_by(AuditLog.seq.desc()).limit(limit)
-        return db.execute(stmt).scalars().all()
+        rows = list(db["audit_logs"].find({}).sort("seq", DESCENDING).limit(limit))
+        return [AuditLog.from_doc(r) for r in rows]
 
-    # Ordinary user sees audit entries for documents they own, plus their own auth events
-    owned_doc_ids = select(Document.id).where(Document.owner_id == user.id)
-    stmt = (
-        select(AuditLog)
-        .where(
-            or_(
-                AuditLog.document_id.in_(owned_doc_ids),
-                (AuditLog.document_id.is_(None) & (AuditLog.actor_id == user.id)),
-            )
-        )
-        .order_by(AuditLog.seq.desc())
-        .limit(limit)
-    )
-    return db.execute(stmt).scalars().all()
+    owned_doc_ids = [d["_id"] for d in db["documents"].find({"owner_id": user.id}, {"_id": 1})]
+    query = {
+        "$or": [
+            {"document_id": {"$in": owned_doc_ids}},
+            {"document_id": None, "actor_id": user.id},
+        ]
+    }
+    rows = list(db["audit_logs"].find(query).sort("seq", DESCENDING).limit(limit))
+    return [AuditLog.from_doc(r) for r in rows]

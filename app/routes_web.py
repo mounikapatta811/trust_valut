@@ -1,15 +1,16 @@
 from __future__ import annotations
 
+from typing import Any
 from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile, status
 from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
-from sqlalchemy import select
-from sqlalchemy.orm import Session
+from pymongo import DESCENDING
+from pymongo.database import Database
 
 from app.audit import verify_audit_chain
-from app.authz import get_active_document_or_404, get_effective_permission, require_can_view, require_can_view_audit
+from app.authz import get_active_document_or_404, require_can_view
 from app.config import settings
 from app.database import get_db
 from app.deps import AuthContext, get_optional_auth, require_web_auth
@@ -72,7 +73,7 @@ def register_submit(
     email: str = Form(...),
     full_name: str = Form(...),
     password: str = Form(...),
-    db: Session = Depends(get_db),
+    db: Database[dict[str, Any]] = Depends(get_db),
 ):
     try:
         register_user(db, email=email, full_name=full_name, password=password, ip=client_ip(request))
@@ -121,7 +122,7 @@ def login_submit(
     email: str = Form(...),
     password: str = Form(...),
     next: str | None = Form(default=None),
-    db: Session = Depends(get_db),
+    db: Database[dict[str, Any]] = Depends(get_db),
 ):
     try:
         _, raw_token, _ = authenticate_user(db, request, email=email, password=password)
@@ -151,7 +152,7 @@ def logout_submit(
     request: Request,
     csrf_token: str = Form(default=""),
     auth: AuthContext = Depends(require_web_auth),
-    db: Session = Depends(get_db),
+    db: Database[dict[str, Any]] = Depends(get_db),
 ):
     verify_csrf_for_form(request, auth.session, csrf_token)
     logout_session(db, auth.session, auth.user, request)
@@ -166,7 +167,7 @@ def my_documents_page(
     flash: str | None = Query(default=None),
     error: str | None = Query(default=None),
     auth: AuthContext = Depends(require_web_auth),
-    db: Session = Depends(get_db),
+    db: Database[dict[str, Any]] = Depends(get_db),
 ):
     docs = list_user_documents(db, auth.user)
     return templates.TemplateResponse(
@@ -191,7 +192,7 @@ async def upload_document_submit(
     title: str = Form(default=""),
     file: UploadFile = File(...),
     auth: AuthContext = Depends(require_web_auth),
-    db: Session = Depends(get_db),
+    db: Database[dict[str, Any]] = Depends(get_db),
 ):
     verify_csrf_for_form(request, auth.session, csrf_token)
     try:
@@ -220,11 +221,15 @@ def document_detail_page(
     flash: str | None = Query(default=None),
     error: str | None = Query(default=None),
     auth: AuthContext = Depends(require_web_auth),
-    db: Session = Depends(get_db),
+    db: Database[dict[str, Any]] = Depends(get_db),
 ):
     doc = get_active_document_or_404(db, document_id)
     perm = require_can_view(db, auth.user, doc)
-    owner = db.execute(select(User).where(User.id == doc.owner_id)).scalar_one()
+    owner_raw = db["users"].find_one({"_id": doc.owner_id})
+    if owner_raw is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Document owner not found")
+    owner = User.from_doc(owner_raw)
+
     can_manage = perm in ("owner", "admin")
     can_download = perm in ("owner", "admin", "download")
     shares = get_document_shares(db, doc) if can_manage else []
@@ -254,7 +259,7 @@ def document_view_content(
     document_id: str,
     request: Request,
     auth: AuthContext = Depends(require_web_auth),
-    db: Session = Depends(get_db),
+    db: Database[dict[str, Any]] = Depends(get_db),
 ):
     return prepare_view_response(
         db,
@@ -269,7 +274,7 @@ def document_download_content(
     document_id: str,
     request: Request,
     auth: AuthContext = Depends(require_web_auth),
-    db: Session = Depends(get_db),
+    db: Database[dict[str, Any]] = Depends(get_db),
 ):
     return prepare_download_response(
         db,
@@ -287,7 +292,7 @@ def document_share_submit(
     target_email: str = Form(...),
     permission: str = Form(...),
     auth: AuthContext = Depends(require_web_auth),
-    db: Session = Depends(get_db),
+    db: Database[dict[str, Any]] = Depends(get_db),
 ):
     verify_csrf_for_form(request, auth.session, csrf_token)
     try:
@@ -319,7 +324,7 @@ def document_revoke_submit(
     csrf_token: str = Form(default=""),
     target_user_id: str = Form(...),
     auth: AuthContext = Depends(require_web_auth),
-    db: Session = Depends(get_db),
+    db: Database[dict[str, Any]] = Depends(get_db),
 ):
     verify_csrf_for_form(request, auth.session, csrf_token)
     try:
@@ -349,7 +354,7 @@ def document_delete_submit(
     request: Request,
     csrf_token: str = Form(default=""),
     auth: AuthContext = Depends(require_web_auth),
-    db: Session = Depends(get_db),
+    db: Database[dict[str, Any]] = Depends(get_db),
 ):
     verify_csrf_for_form(request, auth.session, csrf_token)
     soft_delete_document(
@@ -369,7 +374,7 @@ def share_link_entry(
     share_token: str,
     request: Request,
     auth: AuthContext = Depends(require_web_auth),
-    db: Session = Depends(get_db),
+    db: Database[dict[str, Any]] = Depends(get_db),
 ):
     doc, _ = resolve_share_token_for_user(db, share_token, auth.user, ip=client_ip(request))
     return RedirectResponse(url=f"/documents/{doc.id}", status_code=status.HTTP_303_SEE_OTHER)
@@ -380,7 +385,7 @@ def share_link_download(
     share_token: str,
     request: Request,
     auth: AuthContext = Depends(require_web_auth),
-    db: Session = Depends(get_db),
+    db: Database[dict[str, Any]] = Depends(get_db),
 ):
     doc, _ = resolve_share_token_for_user(db, share_token, auth.user, ip=client_ip(request))
     return prepare_download_response(
@@ -396,14 +401,15 @@ def audit_log_page(
     request: Request,
     document_id: str | None = Query(default=None),
     auth: AuthContext = Depends(require_web_auth),
-    db: Session = Depends(get_db),
+    db: Database[dict[str, Any]] = Depends(get_db),
 ):
     entries = list_audit_logs_for_user(db, auth.user, document_id=document_id, limit=300)
     chain_status = verify_audit_chain(db)
 
-    owned_docs = db.execute(
-        select(Document).where(Document.owner_id == auth.user.id).order_by(Document.created_at.desc())
-    ).scalars().all()
+    owned_docs = [
+        Document.from_doc(d)
+        for d in db["documents"].find({"owner_id": auth.user.id}).sort("created_at", DESCENDING)
+    ]
 
     return templates.TemplateResponse(
         request,

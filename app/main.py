@@ -4,16 +4,16 @@ from contextlib import asynccontextmanager
 from urllib.parse import quote
 
 from fastapi import FastAPI, HTTPException, Request, status
-from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
+from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
-from sqlalchemy import select
 
 from app.audit import record_audit
 from app.config import settings
-from app.database import Base, SessionLocal, engine
+from app.database import close_mongo_client, get_database
 from app.deps import WebAuthRedirect
-from app.models import AuditChainHead, User
+from app.migrations import run_migrations
+from app.models import new_uuid, utcnow
 from app.routes_api import router as api_router
 from app.routes_web import router as web_router
 from app.security import hash_password
@@ -23,43 +23,40 @@ templates = Jinja2Templates(directory="app/templates")
 
 
 def bootstrap_runtime_state() -> None:
-    """Ensure storage dir, chain head, and optional admin seed exist at startup."""
+    """Run MongoDB migrations, ensure storage fallback root, and seed optional admin user."""
     ensure_storage_root()
-    with SessionLocal() as db:
-        head = db.execute(select(AuditChainHead).where(AuditChainHead.id == 1)).scalar_one_or_none()
-        if head is None:
-            db.add(AuditChainHead(id=1, last_seq=0, last_hash="0" * 64))
-            db.flush()
+    db = get_database()
+    run_migrations(db)
 
-        if settings.admin_password:
-            admin_email = settings.admin_email.strip().lower()
-            existing = db.execute(select(User).where(User.email == admin_email)).scalar_one_or_none()
-            if existing is None:
-                admin = User(
-                    email=admin_email,
-                    full_name="TrustVault Admin",
-                    password_hash=hash_password(settings.admin_password),
-                    role="admin",
-                )
-                db.add(admin)
-                db.flush()
-                record_audit(
-                    db,
-                    actor_id=admin.id,
-                    actor_email=admin.email,
-                    action="REGISTER",
-                    details={"role": "admin", "source": "bootstrap"},
-                )
-        db.commit()
+    if settings.admin_password:
+        admin_email = settings.admin_email.strip().lower()
+        if db["users"].find_one({"email": admin_email}) is None:
+            admin_id = new_uuid()
+            db["users"].insert_one(
+                {
+                    "_id": admin_id,
+                    "email": admin_email,
+                    "full_name": "TrustVault Admin",
+                    "password_hash": hash_password(settings.admin_password),
+                    "role": "admin",
+                    "created_at": utcnow(),
+                }
+            )
+            record_audit(
+                db,
+                actor_id=admin_id,
+                actor_email=admin_email,
+                action="REGISTER",
+                details={"role": "admin", "source": "bootstrap"},
+            )
 
 
-def create_app(*, init_db_tables: bool = False) -> FastAPI:
+def create_app() -> FastAPI:
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
-        if init_db_tables:
-            Base.metadata.create_all(bind=engine)
         bootstrap_runtime_state()
         yield
+        close_mongo_client()
 
     application = FastAPI(
         title=settings.app_name,

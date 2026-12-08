@@ -14,22 +14,15 @@ class Settings(BaseSettings):
 
     app_name: str = "TrustVault"
     secret_key: str = secrets.token_urlsafe(32)
-    database_url: str = "sqlite:///./data/trustvault.db"
+    mongodb_uri: str = "mongodb://localhost:27017"
+    mongodb_db: str = "trustvault"
+    storage_backend: str = "gridfs"  # "gridfs" | "local"
     storage_dir: str = "./storage/blobs"
     max_upload_bytes: int = 26_214_400  # 25 MB
     session_ttl_hours: int = 24
     cookie_secure: bool = False
     admin_email: str = "admin@trustvault.local"
     admin_password: str = ""
-
-    @property
-    def normalized_database_url(self) -> str:
-        url = self.database_url.strip()
-        if url.startswith("postgres://"):
-            return "postgresql+psycopg://" + url[len("postgres://") :]
-        if url.startswith("postgresql://") and "+psycopg" not in url:
-            return "postgresql+psycopg://" + url[len("postgresql://") :]
-        return url
 
     @property
     def storage_path(self) -> Path:

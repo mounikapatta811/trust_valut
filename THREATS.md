@@ -46,11 +46,11 @@ This document enumerates the concrete attack vectors considered when designing T
 - **Proof Tests:** `test_g3_permission_levels_view_cannot_download_or_share`, `test_g4_owners_only_share_revoke_delete_and_audit_access`, `test_auth_lifecycle_and_role_escalation_blocked`
 
 ## 6. Audit Log Deletion, Forgery, or Silent Tampering (G5)
-- **Threat:** An attacker or rogue user attempts to edit/delete audit entries via HTTP (`PUT`/`PATCH`/`DELETE /api/audit/{id}`), delete a document to wipe its audit trail (`ON DELETE CASCADE`), or tamper directly with rows in the `audit_logs` table.
+- **Threat:** An attacker or rogue user attempts to edit/delete audit entries via HTTP (`PUT`/`PATCH`/`DELETE /api/audit/{id}`), delete a document to wipe its audit trail, or tamper directly with documents in MongoDB's `audit_logs` collection.
 - **Mitigation:**
   - HTTP mutation methods on `/api/audit/*` are explicitly rejected with `405 Method Not Allowed`.
-  - Documents use soft-delete (`deleted_at`) with `ON DELETE RESTRICT` on `audit_logs.document_id`, preserving complete document audit history even after deletion.
-  - Database triggers installed by Alembic (`trg_audit_logs_no_update` / `trg_audit_logs_no_delete` on SQLite; `trg_audit_logs_immutable` on PostgreSQL) abort any SQL `UPDATE` or `DELETE` on `audit_logs`.
+  - Documents use soft-delete (`deleted_at`) while preserving `audit_logs` entries and `document_title` snapshots forever.
+  - A unique index (`uq_audit_seq`) prevents duplicate sequence numbers, and `record_audit` updates `audit_chain_head` with optimistic compare-and-swap (`last_seq`, `last_hash`) so concurrent writers cannot fork the chain.
   - Every `audit_logs` entry computes a SHA-256 `entry_hash` over canonical JSON including `seq`, all event fields, UTC microsecond timestamp, and `prev_hash`. `verify_audit_chain` (`app/audit.py`) detects any gap, reorder, or field mutation.
 - **Proof Test:** `test_g5_audit_trail_completeness_immutability_and_tamper_detection`, `test_g4_owners_only_share_revoke_delete_and_audit_access`
 

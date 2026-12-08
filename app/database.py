@@ -1,53 +1,45 @@
 from __future__ import annotations
 
-from pathlib import Path
-from typing import Generator
+from typing import Any, Generator
 
-from sqlalchemy import create_engine, event
-from sqlalchemy.engine import Engine
-from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
+from pymongo import MongoClient
+from pymongo.database import Database
 
 from app.config import settings
 
-
-class Base(DeclarativeBase):
-    pass
-
-
-def _ensure_sqlite_dir(db_url: str) -> None:
-    if db_url.startswith("sqlite:///"):
-        raw_path = db_url[len("sqlite:///") :]
-        if raw_path and raw_path != ":memory:":
-            Path(raw_path).parent.mkdir(parents=True, exist_ok=True)
+_client: MongoClient[dict[str, Any]] | None = None
+_override_db: Database[dict[str, Any]] | None = None
 
 
-def create_app_engine(db_url: str | None = None) -> Engine:
-    url = db_url or settings.normalized_database_url
-    _ensure_sqlite_dir(url)
-    connect_args = {}
-    if url.startswith("sqlite"):
-        connect_args = {"check_same_thread": False, "timeout": 30}
-    eng = create_engine(url, connect_args=connect_args, pool_pre_ping=True)
-
-    if url.startswith("sqlite"):
-
-        @event.listens_for(eng, "connect")
-        def _set_sqlite_pragma(dbapi_connection, connection_record):  # type: ignore[no-untyped-def]
-            cursor = dbapi_connection.cursor()
-            cursor.execute("PRAGMA foreign_keys=ON")
-            cursor.execute("PRAGMA journal_mode=WAL")
-            cursor.close()
-
-    return eng
+def set_database_override(db: Database[dict[str, Any]] | None) -> None:
+    """Used by test suites to inject an isolated mongomock or test MongoDB database."""
+    global _override_db
+    _override_db = db
 
 
-engine = create_app_engine()
-SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False, expire_on_commit=False)
+def get_mongo_client() -> MongoClient[dict[str, Any]]:
+    global _client
+    if _client is None:
+        _client = MongoClient(
+            settings.mongodb_uri,
+            serverSelectionTimeoutMS=10000,
+            tz_aware=True,
+        )
+    return _client
 
 
-def get_db() -> Generator[Session, None, None]:
-    db = SessionLocal()
-    try:
-        yield db
-    finally:
-        db.close()
+def get_database() -> Database[dict[str, Any]]:
+    if _override_db is not None:
+        return _override_db
+    return get_mongo_client()[settings.mongodb_db]
+
+
+def get_db() -> Generator[Database[dict[str, Any]], None, None]:
+    yield get_database()
+
+
+def close_mongo_client() -> None:
+    global _client
+    if _client is not None:
+        _client.close()
+        _client = None

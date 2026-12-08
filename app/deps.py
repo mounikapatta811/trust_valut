@@ -1,10 +1,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Any
 
 from fastapi import Depends, HTTPException, Request, status
-from sqlalchemy import select
-from sqlalchemy.orm import Session
+from pymongo.database import Database
 
 from app.database import get_db
 from app.models import User, UserSession
@@ -24,15 +24,15 @@ class WebAuthRedirect(Exception):
 
 def get_optional_auth(
     request: Request,
-    db: Session = Depends(get_db),
+    db: Database[dict[str, Any]] = Depends(get_db),
 ) -> AuthContext | None:
     session_row = resolve_session_from_request(request, db)
     if session_row is None:
         return None
-    user = db.execute(select(User).where(User.id == session_row.user_id)).scalar_one_or_none()
-    if user is None:
+    user_raw = db["users"].find_one({"_id": session_row.user_id})
+    if user_raw is None:
         return None
-    return AuthContext(user=user, session=session_row)
+    return AuthContext(user=User.from_doc(user_raw), session=session_row)
 
 
 def require_api_auth(

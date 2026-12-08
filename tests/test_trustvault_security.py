@@ -2,11 +2,9 @@ from __future__ import annotations
 
 import re
 import uuid
+from datetime import datetime, timedelta, timezone
 
-import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import text
-from sqlalchemy.exc import DatabaseError
 
 from app.audit import verify_audit_chain
 
@@ -255,7 +253,7 @@ def test_g4_owners_only_share_revoke_delete_and_audit_access(isolated_env):
 
 def test_g5_audit_trail_completeness_immutability_and_tamper_detection(isolated_env):
     app = isolated_env["app"]
-    SessionLocal = isolated_env["SessionLocal"]
+    db = isolated_env["db"]
 
     alice, _ = _api_register_and_login(app, "alice5@example.com", "Alice Five")
     bob, bob_user = _api_register_and_login(app, "bob5@example.com", "Bob Five")
@@ -294,26 +292,17 @@ def test_g5_audit_trail_completeness_immutability_and_tamper_detection(isolated_
     assert alice.put(f"/api/audit/{first_id}", json={"action": "FAKE"}).status_code == 405
     assert alice.patch(f"/api/audit/{first_id}", json={"action": "FAKE"}).status_code == 405
 
-    # Database trigger rejects raw UPDATE and DELETE on audit_logs
-    with SessionLocal() as db:
-        with pytest.raises(DatabaseError):
-            db.execute(text("UPDATE audit_logs SET action = 'TAMPERED' WHERE seq = 1"))
-            db.commit()
-        db.rollback()
+    # Simulate direct DB tampering in MongoDB -> hash chain detects exact seq!
+    db["audit_logs"].update_one({"seq": 2}, {"$set": {"action": "FORGED"}})
+    tamper_check = verify_audit_chain(db)
+    assert tamper_check["valid"] is False
+    assert tamper_check["broken_seq"] == 2
 
-        with pytest.raises(DatabaseError):
-            db.execute(text("DELETE FROM audit_logs WHERE seq = 1"))
-            db.commit()
-        db.rollback()
-
-        # Simulate extreme compromise where trigger was dropped and row mutated -> hash chain detects it!
-        db.execute(text("DROP TRIGGER trg_audit_logs_no_update"))
-        db.execute(text("UPDATE audit_logs SET action = 'FORGED' WHERE seq = 2"))
-        db.commit()
-
-        tamper_check = verify_audit_chain(db)
-        assert tamper_check["valid"] is False
-        assert tamper_check["broken_seq"] == 2
+    # Simulate row deletion gap -> hash chain detects gap!
+    db["audit_logs"].delete_one({"seq": 1})
+    gap_check = verify_audit_chain(db)
+    assert gap_check["valid"] is False
+    assert gap_check["broken_seq"] == 1
 
 
 def test_xss_neutralization_path_traversal_and_web_csrf(isolated_env):
@@ -388,11 +377,8 @@ def test_admin_can_inspect_audit_and_manage(isolated_env):
 
 
 def test_expired_session_rejected_and_cross_site_api_blocked(isolated_env):
-    from datetime import datetime, timedelta, timezone
-    from app.models import UserSession
-
     app = isolated_env["app"]
-    SessionLocal = isolated_env["SessionLocal"]
+    db = isolated_env["db"]
     alice, _ = _api_register_and_login(app, "alice_exp@example.com", "Alice Exp")
 
     # Cross-site cookie request must be refused by Sec-Fetch-Site / Origin check
@@ -403,13 +389,8 @@ def test_expired_session_rejected_and_cross_site_api_blocked(isolated_env):
     )
     assert cross.status_code == 403
 
-    # Expire session in DB -> immediately rejected
-    with SessionLocal() as db:
-        sess = db.query(UserSession).first()
-        assert sess is not None
-        sess.expires_at = datetime.now(timezone.utc) - timedelta(minutes=5)
-        db.commit()
-
+    # Expire session in MongoDB -> immediately rejected
+    db["sessions"].update_many({}, {"$set": {"expires_at": datetime.now(timezone.utc) - timedelta(minutes=5)}})
     assert alice.get("/api/auth/me").status_code == 401
 
 
@@ -496,4 +477,3 @@ def test_empty_and_oversized_upload_rejected(isolated_env, monkeypatch):
         files={"file": ("big.txt", b"0123456789abcdef0", "text/plain")},
     )
     assert big.status_code == 413
-
