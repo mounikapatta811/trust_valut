@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import json
 from typing import Any
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, Response, UploadFile, status
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 from pymongo.database import Database
 
@@ -14,24 +16,41 @@ from app.deps import AuthContext, require_api_auth
 from app.security import SESSION_COOKIE_NAME, client_ip, verify_same_origin_for_api
 from app.services import (
     authenticate_user,
+    begin_mfa_setup,
+    change_user_password,
+    complete_mfa_login,
     confirm_password_reset,
+    deactivate_account,
+    disable_mfa,
+    enable_mfa,
+    export_user_data,
     get_document_shares,
+    get_security_dashboard,
     list_audit_logs_for_user,
     list_document_versions,
+    list_trash_documents,
     list_user_documents,
     logout_all_sessions,
     logout_session,
+    permanently_delete_document,
     prepare_download_response,
     prepare_view_response,
     register_user,
     request_password_reset,
     resolve_share_token_for_user,
+    restore_document,
     revoke_share,
+    revoke_single_session,
+    search_documents,
     share_document,
     soft_delete_document,
+    update_document_metadata,
+    update_notification_preferences,
     update_share,
+    update_user_profile,
     upload_document,
     upload_document_version,
+    verify_document_integrity,
 )
 
 router = APIRouter(prefix="/api", tags=["api"])
@@ -46,6 +65,21 @@ class RegisterRequest(BaseModel):
 class LoginRequest(BaseModel):
     email: str
     password: str
+    mfa_code: str | None = None
+
+
+class MfaVerifyRequest(BaseModel):
+    mfa_token: str
+    code: str
+
+
+class MfaCodeRequest(BaseModel):
+    code: str
+
+
+class MfaDisableRequest(BaseModel):
+    current_password: str
+    code: str
 
 
 class PasswordResetRequestBody(BaseModel):
@@ -55,6 +89,30 @@ class PasswordResetRequestBody(BaseModel):
 class PasswordResetConfirmBody(BaseModel):
     token: str
     new_password: str
+
+
+class ProfileUpdateRequest(BaseModel):
+    full_name: str
+
+
+class PasswordChangeRequest(BaseModel):
+    current_password: str
+    new_password: str
+
+
+class NotificationPrefsRequest(BaseModel):
+    prefs: dict[str, bool]
+
+
+class DeactivateAccountRequest(BaseModel):
+    current_password: str
+    mfa_code: str | None = None
+
+
+class DocumentMetadataUpdateRequest(BaseModel):
+    title: str | None = None
+    category: str | None = None
+    tags: list[str] | str | None = None
 
 
 class ShareRequest(BaseModel):
@@ -85,7 +143,10 @@ def _serialize_doc(doc, permission: str | None = None) -> dict:
         "size_bytes": doc.size_bytes,
         "sha256_digest": doc.sha256_digest,
         "current_version": doc.current_version,
+        "category": doc.category,
+        "tags": doc.tags,
         "created_at": doc.created_at.isoformat(),
+        "deleted_at": doc.deleted_at.isoformat() if doc.deleted_at else None,
         "permission": permission,
     }
 
@@ -160,11 +221,62 @@ def api_login(
     response: Response,
     db: Database[dict[str, Any]] = Depends(get_db),
 ):
-    user, raw_token, session_row = authenticate_user(
+    res = authenticate_user(
         db,
         request,
         email=payload.email,
         password=payload.password,
+        mfa_code=payload.mfa_code,
+    )
+    if res["mfa_required"]:
+        return JSONResponse(
+            status_code=status.HTTP_202_ACCEPTED,
+            content={
+                "mfa_required": True,
+                "mfa_token": res["mfa_token"],
+                "detail": "MFA verification required",
+            },
+        )
+
+    user = res["user"]
+    raw_token = res["token"]
+    session_row = res["session"]
+    response.set_cookie(
+        key=SESSION_COOKIE_NAME,
+        value=raw_token,
+        httponly=True,
+        samesite="lax",
+        secure=settings.cookie_secure,
+        max_age=settings.session_ttl_hours * 3600,
+        path="/",
+    )
+    return {
+        "mfa_required": False,
+        "access_token": raw_token,
+        "token_type": "bearer",
+        "csrf_token": session_row.csrf_token,
+        "user": {
+            "id": user.id,
+            "email": user.email,
+            "full_name": user.full_name,
+            "role": user.role,
+            "mfa_enabled": user.mfa_enabled,
+        },
+    }
+
+
+@router.post("/auth/mfa/verify")
+def api_mfa_verify(
+    payload: MfaVerifyRequest,
+    request: Request,
+    response: Response,
+    db: Database[dict[str, Any]] = Depends(get_db),
+):
+    user, raw_token, session_row, _ = complete_mfa_login(
+        db,
+        request,
+        mfa_token=payload.mfa_token,
+        code=payload.code,
     )
     response.set_cookie(
         key=SESSION_COOKIE_NAME,
@@ -184,8 +296,49 @@ def api_login(
             "email": user.email,
             "full_name": user.full_name,
             "role": user.role,
+            "mfa_enabled": user.mfa_enabled,
         },
     }
+
+
+@router.post("/auth/mfa/setup")
+def api_mfa_setup(
+    request: Request,
+    auth: AuthContext = Depends(require_api_auth),
+    db: Database[dict[str, Any]] = Depends(get_db),
+):
+    verify_same_origin_for_api(request)
+    return begin_mfa_setup(db, auth.user)
+
+
+@router.post("/auth/mfa/enable")
+def api_mfa_enable(
+    payload: MfaCodeRequest,
+    request: Request,
+    auth: AuthContext = Depends(require_api_auth),
+    db: Database[dict[str, Any]] = Depends(get_db),
+):
+    verify_same_origin_for_api(request)
+    recovery_codes = enable_mfa(db, auth.user, code=payload.code, ip=client_ip(request))
+    return {"mfa_enabled": True, "recovery_codes": recovery_codes}
+
+
+@router.post("/auth/mfa/disable")
+def api_mfa_disable(
+    payload: MfaDisableRequest,
+    request: Request,
+    auth: AuthContext = Depends(require_api_auth),
+    db: Database[dict[str, Any]] = Depends(get_db),
+):
+    verify_same_origin_for_api(request)
+    disable_mfa(
+        db,
+        auth.user,
+        current_password=payload.current_password,
+        code=payload.code,
+        ip=client_ip(request),
+    )
+    return {"mfa_enabled": False}
 
 
 @router.post("/auth/logout")
@@ -212,6 +365,18 @@ def api_logout_all(
     revoked_count = logout_all_sessions(db, auth.user, request)
     response.delete_cookie(SESSION_COOKIE_NAME, path="/")
     return {"status": "logged_out_all", "revoked_sessions": revoked_count}
+
+
+@router.delete("/auth/sessions/{session_id}")
+def api_revoke_session(
+    session_id: str,
+    request: Request,
+    auth: AuthContext = Depends(require_api_auth),
+    db: Database[dict[str, Any]] = Depends(get_db),
+):
+    verify_same_origin_for_api(request)
+    revoke_single_session(db, user=auth.user, session_id=session_id, ip=client_ip(request))
+    return {"status": "revoked", "session_id": session_id}
 
 
 @router.post("/auth/password-reset/request")
@@ -241,8 +406,96 @@ def api_me(auth: AuthContext = Depends(require_api_auth)):
         "email": auth.user.email,
         "full_name": auth.user.full_name,
         "role": auth.user.role,
+        "mfa_enabled": auth.user.mfa_enabled,
+        "notification_prefs": auth.user.notification_prefs,
     }
 
+
+# --- Account Management & Data Export ---
+
+@router.patch("/account/profile")
+def api_update_profile(
+    payload: ProfileUpdateRequest,
+    request: Request,
+    auth: AuthContext = Depends(require_api_auth),
+    db: Database[dict[str, Any]] = Depends(get_db),
+):
+    verify_same_origin_for_api(request)
+    updated = update_user_profile(db, auth.user, full_name=payload.full_name, ip=client_ip(request))
+    return {"id": updated.id, "email": updated.email, "full_name": updated.full_name}
+
+
+@router.post("/account/password")
+def api_change_password(
+    payload: PasswordChangeRequest,
+    request: Request,
+    auth: AuthContext = Depends(require_api_auth),
+    db: Database[dict[str, Any]] = Depends(get_db),
+):
+    verify_same_origin_for_api(request)
+    change_user_password(
+        db,
+        auth.user,
+        current_session_id=auth.session.id,
+        current_password=payload.current_password,
+        new_password=payload.new_password,
+        ip=client_ip(request),
+    )
+    return {"status": "password_changed"}
+
+
+@router.get("/account/notifications")
+def api_get_notifications(auth: AuthContext = Depends(require_api_auth)):
+    return {"notification_prefs": auth.user.notification_prefs}
+
+
+@router.put("/account/notifications")
+def api_update_notifications(
+    payload: NotificationPrefsRequest,
+    request: Request,
+    auth: AuthContext = Depends(require_api_auth),
+    db: Database[dict[str, Any]] = Depends(get_db),
+):
+    verify_same_origin_for_api(request)
+    merged = update_notification_preferences(db, auth.user, prefs=payload.prefs, ip=client_ip(request))
+    return {"notification_prefs": merged}
+
+
+@router.get("/account/export")
+def api_export_data(
+    request: Request,
+    auth: AuthContext = Depends(require_api_auth),
+    db: Database[dict[str, Any]] = Depends(get_db),
+):
+    data = export_user_data(db, auth.user, ip=client_ip(request))
+    return Response(
+        content=json.dumps(data, indent=2),
+        media_type="application/json",
+        headers={"Content-Disposition": 'attachment; filename="trustvault-export.json"'},
+    )
+
+
+@router.post("/account/deactivate")
+def api_deactivate_account(
+    payload: DeactivateAccountRequest,
+    request: Request,
+    response: Response,
+    auth: AuthContext = Depends(require_api_auth),
+    db: Database[dict[str, Any]] = Depends(get_db),
+):
+    verify_same_origin_for_api(request)
+    deactivate_account(
+        db,
+        auth.user,
+        current_password=payload.current_password,
+        mfa_code=payload.mfa_code,
+        ip=client_ip(request),
+    )
+    response.delete_cookie(SESSION_COOKIE_NAME, path="/")
+    return {"status": "deactivated"}
+
+
+# --- Documents, Search, Trash, Versions ---
 
 @router.get("/documents")
 def api_list_documents(
@@ -264,11 +517,61 @@ def api_list_documents(
     }
 
 
+@router.get("/documents/search")
+def api_search_documents(
+    scope: str = Query(default="all"),
+    q: str = Query(default=""),
+    category: str = Query(default=""),
+    tag: str = Query(default=""),
+    owner_email: str = Query(default=""),
+    file_type: str = Query(default=""),
+    permission: str = Query(default=""),
+    date_from: str = Query(default=""),
+    date_to: str = Query(default=""),
+    sort: str = Query(default="newest"),
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=20, ge=1, le=100),
+    auth: AuthContext = Depends(require_api_auth),
+    db: Database[dict[str, Any]] = Depends(get_db),
+):
+    res = search_documents(
+        db,
+        auth.user,
+        scope=scope,
+        q=q,
+        category=category,
+        tag=tag,
+        owner_email=owner_email,
+        file_type=file_type,
+        permission=permission,
+        date_from=date_from,
+        date_to=date_to,
+        sort=sort,
+        page=page,
+        page_size=page_size,
+    )
+    return {
+        "items": [
+            {
+                **_serialize_doc(item["document"], item["permission"]),
+                "owner_email": item["owner_email"],
+            }
+            for item in res["items"]
+        ],
+        "total": res["total"],
+        "page": res["page"],
+        "page_size": res["page_size"],
+        "total_pages": res["total_pages"],
+    }
+
+
 @router.post("/documents/upload", status_code=status.HTTP_201_CREATED)
 async def api_upload_document(
     request: Request,
     file: UploadFile = File(...),
     title: str | None = Form(default=None),
+    category: str | None = Form(default=None),
+    tags: str | None = Form(default=None),
     auth: AuthContext = Depends(require_api_auth),
     db: Database[dict[str, Any]] = Depends(get_db),
 ):
@@ -278,6 +581,8 @@ async def api_upload_document(
         owner=auth.user,
         file=file,
         title=title,
+        category=category,
+        tags=tags,
         ip=client_ip(request),
     )
     return _serialize_doc(doc, "owner")
@@ -311,6 +616,27 @@ def api_get_document(
     return result
 
 
+@router.patch("/documents/{document_id}")
+def api_update_document_metadata(
+    document_id: str,
+    payload: DocumentMetadataUpdateRequest,
+    request: Request,
+    auth: AuthContext = Depends(require_api_auth),
+    db: Database[dict[str, Any]] = Depends(get_db),
+):
+    verify_same_origin_for_api(request)
+    doc = update_document_metadata(
+        db,
+        actor=auth.user,
+        document_id=document_id,
+        title=payload.title,
+        category=payload.category,
+        tags=payload.tags,
+        ip=client_ip(request),
+    )
+    return _serialize_doc(doc, "owner")
+
+
 @router.get("/documents/{document_id}/view")
 def api_view_document(
     document_id: str,
@@ -339,6 +665,17 @@ def api_download_document(
         document_id=document_id,
         ip=client_ip(request),
     )
+
+
+@router.post("/documents/{document_id}/verify-integrity")
+def api_verify_document_integrity(
+    document_id: str,
+    request: Request,
+    auth: AuthContext = Depends(require_api_auth),
+    db: Database[dict[str, Any]] = Depends(get_db),
+):
+    verify_same_origin_for_api(request)
+    return verify_document_integrity(db, user=auth.user, document_id=document_id, ip=client_ip(request))
 
 
 @router.get("/documents/{document_id}/versions")
@@ -503,6 +840,39 @@ def api_delete_document(
     return {"status": "deleted", "document_id": doc.id}
 
 
+@router.get("/trash")
+def api_list_trash(
+    auth: AuthContext = Depends(require_api_auth),
+    db: Database[dict[str, Any]] = Depends(get_db),
+):
+    docs = list_trash_documents(db, auth.user)
+    return {"items": [_serialize_doc(d, "owner") for d in docs]}
+
+
+@router.post("/documents/{document_id}/restore")
+def api_restore_document(
+    document_id: str,
+    request: Request,
+    auth: AuthContext = Depends(require_api_auth),
+    db: Database[dict[str, Any]] = Depends(get_db),
+):
+    verify_same_origin_for_api(request)
+    doc = restore_document(db, actor=auth.user, document_id=document_id, ip=client_ip(request))
+    return _serialize_doc(doc, "owner")
+
+
+@router.delete("/documents/{document_id}/permanent")
+def api_permanent_delete_document(
+    document_id: str,
+    request: Request,
+    auth: AuthContext = Depends(require_api_auth),
+    db: Database[dict[str, Any]] = Depends(get_db),
+):
+    verify_same_origin_for_api(request)
+    doc = permanently_delete_document(db, actor=auth.user, document_id=document_id, ip=client_ip(request))
+    return {"status": "permanently_deleted", "document_id": doc.id}
+
+
 @router.get("/s/{share_token}")
 def api_access_via_share_token(
     share_token: str,
@@ -533,6 +903,48 @@ def api_download_via_share_token(
         document_id=doc.id,
         ip=client_ip(request),
     )
+
+
+@router.get("/security/dashboard")
+def api_security_dashboard(
+    auth: AuthContext = Depends(require_api_auth),
+    db: Database[dict[str, Any]] = Depends(get_db),
+):
+    data = get_security_dashboard(db, auth.user, current_session_id=auth.session.id)
+    return {
+        "mfa_enabled": data["mfa_enabled"],
+        "failed_login_count": data["failed_login_count"],
+        "audit_status": data["audit_status"],
+        "active_sessions": [
+            {
+                **s,
+                "created_at": s["created_at"].isoformat(),
+                "last_seen_at": s["last_seen_at"].isoformat() if s["last_seen_at"] else None,
+                "expires_at": s["expires_at"].isoformat(),
+            }
+            for s in data["active_sessions"]
+        ],
+        "active_shares": [
+            {
+                **sh,
+                "created_at": sh["created_at"].isoformat(),
+                "expires_at": sh["expires_at"].isoformat() if sh["expires_at"] else None,
+            }
+            for sh in data["active_shares"]
+        ],
+        "expiring_shares": [
+            {
+                **sh,
+                "created_at": sh["created_at"].isoformat(),
+                "expires_at": sh["expires_at"].isoformat() if sh["expires_at"] else None,
+            }
+            for sh in data["expiring_shares"]
+        ],
+        "account_activity": [_serialize_audit(e) for e in data["account_activity"]],
+        "doc_access_events": [_serialize_audit(e) for e in data["doc_access_events"]],
+        "unauthorized_attempts": [_serialize_audit(e) for e in data["unauthorized_attempts"]],
+        "admin_summary": data["admin_summary"],
+    }
 
 
 @router.get("/audit")

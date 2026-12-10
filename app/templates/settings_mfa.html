@@ -1,0 +1,78 @@
+{% extends "base.html" %}
+{% block title %}MFA Security — TrustVault{% endblock %}
+{% block content %}
+<div class="card-header">
+  <div>
+    <h1>Two-Factor Authentication (TOTP MFA)</h1>
+    <p class="muted">Protect your account with an authenticator app and single-use recovery codes.</p>
+  </div>
+  {% if user.mfa_enabled %}
+    <span class="badge badge-download">MFA Enabled</span>
+  {% else %}
+    <span class="badge badge-view">MFA Disabled</span>
+  {% endif %}
+</div>
+
+{% if flash %}
+  <div class="alert alert-success" role="status">{{ flash }}</div>
+{% endif %}
+{% if error %}
+  <div class="alert alert-error" role="alert">{{ error }}</div>
+{% endif %}
+
+{% if recovery_codes %}
+  <div class="card">
+    <h2>Save Your Single-Use Recovery Codes</h2>
+    <p class="muted">Each code can be used once if you lose your authenticator app. Store them safely — TrustVault stores only SHA-256 hashes.</p>
+    <div class="recovery-grid">
+      {% for rc in recovery_codes %}
+        <div class="recovery-code">{{ rc }}</div>
+      {% endfor %}
+    </div>
+  </div>
+{% endif %}
+
+{% if not user.mfa_enabled %}
+  <div class="card">
+    {% if setup_data %}
+      <h2>Step 2: Scan QR Code &amp; Verify</h2>
+      <div class="qr-box">
+        <img src="{{ setup_data.qr_svg_data_uri }}" alt="TrustVault MFA QR Code" width="200" height="200">
+      </div>
+      <p class="muted">Manual setup key: <span class="mono">{{ setup_data.secret }}</span></p>
+      <form method="post" action="/settings/mfa/enable" style="max-width: 340px; margin-top: 14px;">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <div class="form-group">
+          <label for="mfa_code">6-Digit Authenticator Code</label>
+          <input id="mfa_code" type="text" name="code" required autocomplete="one-time-code" placeholder="123456">
+        </div>
+        <button type="submit" class="btn">Verify &amp; Enable MFA</button>
+      </form>
+    {% else %}
+      <h2>Enable TOTP Authentication</h2>
+      <p class="muted" style="margin-bottom: 14px;">Compatible with Google Authenticator, Authy, 1Password, and Microsoft Authenticator.</p>
+      <form method="post" action="/settings/mfa/setup">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <button type="submit" class="btn">Generate QR Code &amp; Setup MFA</button>
+      </form>
+    {% endif %}
+  </div>
+{% else %}
+  <div class="card">
+    <h2>Disable MFA</h2>
+    <p class="muted" style="margin-bottom: 14px;">Reauthentication with your current password and a valid TOTP/recovery code is required before disabling MFA.</p>
+    <form method="post" action="/settings/mfa/disable" style="max-width: 400px;">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <div class="form-group">
+        <label for="cur_pw">Current Password</label>
+        <input id="cur_pw" type="password" name="current_password" required>
+      </div>
+      <div class="form-group">
+        <label for="dis_code">6-Digit TOTP or Recovery Code</label>
+        <input id="dis_code" type="text" name="code" required autocomplete="one-time-code">
+      </div>
+      <button type="submit" class="btn btn-danger">Disable MFA</button>
+    </form>
+  </div>
+{% endif %}
+{% endblock %}

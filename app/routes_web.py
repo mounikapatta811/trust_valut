@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+import json
 from typing import Any
 from urllib.parse import quote
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile, status
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, Response, UploadFile, status
 from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 from pymongo import DESCENDING
@@ -14,32 +15,50 @@ from app.authz import get_active_document_or_404, require_can_view
 from app.config import settings
 from app.database import get_db
 from app.deps import AuthContext, get_optional_auth, require_web_auth
-from app.models import Document, User
+from app.models import DEFAULT_NOTIFICATION_PREFS, Document, User
+from app.notifications import EVENT_LABELS
 from app.security import SESSION_COOKIE_NAME, client_ip, verify_csrf_for_form
 from app.services import (
     authenticate_user,
+    begin_mfa_setup,
+    change_user_password,
+    complete_mfa_login,
     confirm_password_reset,
+    deactivate_account,
+    disable_mfa,
+    enable_mfa,
+    export_user_data,
     get_document_shares,
+    get_security_dashboard,
     list_audit_logs_for_user,
     list_document_versions,
-    list_user_documents,
+    list_trash_documents,
     logout_all_sessions,
     logout_session,
+    permanently_delete_document,
     prepare_download_response,
     prepare_view_response,
     register_user,
     request_password_reset,
     resolve_share_token_for_user,
+    restore_document,
     revoke_share,
+    revoke_single_session,
+    search_documents,
     share_document,
     soft_delete_document,
+    update_document_metadata,
+    update_notification_preferences,
     update_share,
+    update_user_profile,
     upload_document,
     upload_document_version,
+    verify_document_integrity,
 )
 
 templates = Jinja2Templates(directory="app/templates")
 router = APIRouter(tags=["web"])
+MFA_COOKIE_NAME = "tv_mfa_pending"
 
 
 def _safe_next_url(next_url: str | None) -> str:
@@ -83,7 +102,7 @@ def register_submit(
 ):
     try:
         register_user(db, email=email, full_name=full_name, password=password, ip=client_ip(request))
-        _, raw_token, _ = authenticate_user(db, request, email=email, password=password)
+        res = authenticate_user(db, request, email=email, password=password)
     except HTTPException as exc:
         return templates.TemplateResponse(
             request,
@@ -100,7 +119,7 @@ def register_submit(
     resp = RedirectResponse(url="/documents", status_code=status.HTTP_303_SEE_OTHER)
     resp.set_cookie(
         key=SESSION_COOKIE_NAME,
-        value=raw_token,
+        value=res["token"],
         httponly=True,
         samesite="lax",
         secure=settings.cookie_secure,
@@ -136,7 +155,13 @@ def login_submit(
     db: Database[dict[str, Any]] = Depends(get_db),
 ):
     try:
-        _, raw_token, _ = authenticate_user(db, request, email=email, password=password)
+        res = authenticate_user(
+            db,
+            request,
+            email=email,
+            password=password,
+            next_url=_safe_next_url(next),
+        )
     except HTTPException as exc:
         return templates.TemplateResponse(
             request,
@@ -145,7 +170,61 @@ def login_submit(
             status_code=exc.status_code,
         )
 
+    if res["mfa_required"]:
+        resp = RedirectResponse(url="/login/mfa", status_code=status.HTTP_303_SEE_OTHER)
+        resp.set_cookie(
+            key=MFA_COOKIE_NAME,
+            value=res["mfa_token"],
+            httponly=True,
+            samesite="lax",
+            secure=settings.cookie_secure,
+            max_age=settings.mfa_challenge_ttl_minutes * 60,
+            path="/login/mfa",
+        )
+        return resp
+
     resp = RedirectResponse(url=_safe_next_url(next), status_code=status.HTTP_303_SEE_OTHER)
+    resp.set_cookie(
+        key=SESSION_COOKIE_NAME,
+        value=res["token"],
+        httponly=True,
+        samesite="lax",
+        secure=settings.cookie_secure,
+        max_age=settings.session_ttl_hours * 3600,
+        path="/",
+    )
+    return resp
+
+
+@router.get("/login/mfa", response_class=HTMLResponse)
+def login_mfa_page(request: Request):
+    mfa_token = request.cookies.get(MFA_COOKIE_NAME, "")
+    if not mfa_token:
+        return RedirectResponse(url="/login", status_code=status.HTTP_303_SEE_OTHER)
+    return templates.TemplateResponse(request, "login_mfa.html", {"error": None})
+
+
+@router.post("/login/mfa", response_class=HTMLResponse)
+def login_mfa_submit(
+    request: Request,
+    code: str = Form(...),
+    db: Database[dict[str, Any]] = Depends(get_db),
+):
+    mfa_token = request.cookies.get(MFA_COOKIE_NAME, "")
+    if not mfa_token:
+        return RedirectResponse(url="/login", status_code=status.HTTP_303_SEE_OTHER)
+    try:
+        _, raw_token, _, next_url = complete_mfa_login(db, request, mfa_token=mfa_token, code=code)
+    except HTTPException as exc:
+        return templates.TemplateResponse(
+            request,
+            "login_mfa.html",
+            {"error": exc.detail},
+            status_code=exc.status_code,
+        )
+
+    resp = RedirectResponse(url=_safe_next_url(next_url), status_code=status.HTTP_303_SEE_OTHER)
+    resp.delete_cookie(MFA_COOKIE_NAME, path="/login/mfa")
     resp.set_cookie(
         key=SESSION_COOKIE_NAME,
         value=raw_token,
@@ -251,23 +330,80 @@ def reset_password_submit(
     )
 
 
+# --- Documents, Search, Organization, Trash ---
+
 @router.get("/documents", response_class=HTMLResponse)
 def my_documents_page(
     request: Request,
+    tab: str = Query(default="all"),
+    q: str = Query(default=""),
+    category: str = Query(default=""),
+    tag: str = Query(default=""),
+    owner_email: str = Query(default=""),
+    file_type: str = Query(default=""),
+    permission: str = Query(default=""),
+    date_from: str = Query(default=""),
+    date_to: str = Query(default=""),
+    sort: str = Query(default="newest"),
+    page: int = Query(default=1, ge=1),
     flash: str | None = Query(default=None),
     error: str | None = Query(default=None),
     auth: AuthContext = Depends(require_web_auth),
     db: Database[dict[str, Any]] = Depends(get_db),
 ):
-    docs = list_user_documents(db, auth.user)
+    owned_res = search_documents(
+        db,
+        auth.user,
+        scope="owned",
+        q=q,
+        category=category,
+        tag=tag,
+        file_type=file_type,
+        date_from=date_from,
+        date_to=date_to,
+        sort=sort,
+        page=page if tab == "owned" else 1,
+        page_size=12,
+    )
+    shared_res = search_documents(
+        db,
+        auth.user,
+        scope="shared",
+        q=q,
+        category=category,
+        tag=tag,
+        owner_email=owner_email,
+        file_type=file_type,
+        permission=permission,
+        date_from=date_from,
+        date_to=date_to,
+        sort=sort,
+        page=page if tab == "shared" else 1,
+        page_size=12,
+    )
     return templates.TemplateResponse(
         request,
         "documents.html",
         {
             "user": auth.user,
+            "active_nav": "documents",
             "csrf_token": auth.session.csrf_token,
-            "owned": docs["owned"],
-            "shared": docs["shared"],
+            "owned_res": owned_res,
+            "shared_res": shared_res,
+            "owned": [item["document"] for item in owned_res["items"]],
+            "shared": shared_res["items"],
+            "tab": tab,
+            "filters": {
+                "q": q,
+                "category": category,
+                "tag": tag,
+                "owner_email": owner_email,
+                "file_type": file_type,
+                "permission": permission,
+                "date_from": date_from,
+                "date_to": date_to,
+                "sort": sort,
+            },
             "flash": flash,
             "error": error,
             "max_upload_mb": settings.max_upload_bytes // (1024 * 1024),
@@ -280,6 +416,8 @@ async def upload_document_submit(
     request: Request,
     csrf_token: str = Form(default=""),
     title: str = Form(default=""),
+    category: str = Form(default=""),
+    tags: str = Form(default=""),
     file: UploadFile = File(...),
     auth: AuthContext = Depends(require_web_auth),
     db: Database[dict[str, Any]] = Depends(get_db),
@@ -291,6 +429,8 @@ async def upload_document_submit(
             owner=auth.user,
             file=file,
             title=title,
+            category=category,
+            tags=tags,
             ip=client_ip(request),
         )
     except HTTPException as exc:
@@ -338,6 +478,7 @@ def document_detail_page(
         "document_detail.html",
         {
             "user": auth.user,
+            "active_nav": "documents",
             "csrf_token": auth.session.csrf_token,
             "doc": doc,
             "owner": owner,
@@ -352,6 +493,54 @@ def document_detail_page(
             "flash": flash,
             "error": error,
         },
+    )
+
+
+@router.post("/documents/{document_id}/metadata")
+def document_metadata_submit(
+    document_id: str,
+    request: Request,
+    csrf_token: str = Form(default=""),
+    title: str = Form(default=""),
+    category: str = Form(default=""),
+    tags: str = Form(default=""),
+    auth: AuthContext = Depends(require_web_auth),
+    db: Database[dict[str, Any]] = Depends(get_db),
+):
+    verify_csrf_for_form(request, auth.session, csrf_token)
+    update_document_metadata(
+        db,
+        actor=auth.user,
+        document_id=document_id,
+        title=title or None,
+        category=category,
+        tags=tags,
+        ip=client_ip(request),
+    )
+    return RedirectResponse(
+        url=f"/documents/{document_id}?flash={quote('Document tags and category updated.')}",
+        status_code=status.HTTP_303_SEE_OTHER,
+    )
+
+
+@router.post("/documents/{document_id}/verify")
+def document_verify_integrity_submit(
+    document_id: str,
+    request: Request,
+    csrf_token: str = Form(default=""),
+    auth: AuthContext = Depends(require_web_auth),
+    db: Database[dict[str, Any]] = Depends(get_db),
+):
+    verify_csrf_for_form(request, auth.session, csrf_token)
+    res = verify_document_integrity(db, user=auth.user, document_id=document_id, ip=client_ip(request))
+    if res["valid"]:
+        return RedirectResponse(
+            url=f"/documents/{document_id}?flash={quote('SHA-256 integrity verified across all versions.')}",
+            status_code=status.HTTP_303_SEE_OTHER,
+        )
+    return RedirectResponse(
+        url=f"/documents/{document_id}?error={quote('Integrity check FAILED: checksum mismatch detected!')}",
+        status_code=status.HTTP_303_SEE_OTHER,
     )
 
 
@@ -588,7 +777,62 @@ def document_delete_submit(
         ip=client_ip(request),
     )
     return RedirectResponse(
-        url=f"/documents?flash={quote('Document deleted. Audit history preserved.')}",
+        url=f"/documents?flash={quote('Document moved to Trash. Shares revoked and audit history preserved.')}",
+        status_code=status.HTTP_303_SEE_OTHER,
+    )
+
+
+@router.get("/trash", response_class=HTMLResponse)
+def trash_page(
+    request: Request,
+    flash: str | None = Query(default=None),
+    error: str | None = Query(default=None),
+    auth: AuthContext = Depends(require_web_auth),
+    db: Database[dict[str, Any]] = Depends(get_db),
+):
+    trashed = list_trash_documents(db, auth.user)
+    return templates.TemplateResponse(
+        request,
+        "trash.html",
+        {
+            "user": auth.user,
+            "active_nav": "trash",
+            "csrf_token": auth.session.csrf_token,
+            "trashed": trashed,
+            "flash": flash,
+            "error": error,
+        },
+    )
+
+
+@router.post("/documents/{document_id}/restore")
+def document_restore_submit(
+    document_id: str,
+    request: Request,
+    csrf_token: str = Form(default=""),
+    auth: AuthContext = Depends(require_web_auth),
+    db: Database[dict[str, Any]] = Depends(get_db),
+):
+    verify_csrf_for_form(request, auth.session, csrf_token)
+    restore_document(db, actor=auth.user, document_id=document_id, ip=client_ip(request))
+    return RedirectResponse(
+        url=f"/documents/{document_id}?flash={quote('Document restored from Trash.')}",
+        status_code=status.HTTP_303_SEE_OTHER,
+    )
+
+
+@router.post("/documents/{document_id}/permanent-delete")
+def document_permanent_delete_submit(
+    document_id: str,
+    request: Request,
+    csrf_token: str = Form(default=""),
+    auth: AuthContext = Depends(require_web_auth),
+    db: Database[dict[str, Any]] = Depends(get_db),
+):
+    verify_csrf_for_form(request, auth.session, csrf_token)
+    permanently_delete_document(db, actor=auth.user, document_id=document_id, ip=client_ip(request))
+    return RedirectResponse(
+        url=f"/trash?flash={quote('Document permanently purged. Audit history preserved.')}",
         status_code=status.HTTP_303_SEE_OTHER,
     )
 
@@ -620,6 +864,304 @@ def share_link_download(
     )
 
 
+# --- Security Dashboard, Audit, MFA, Notifications, Account Settings ---
+
+@router.get("/security", response_class=HTMLResponse)
+def security_dashboard_page(
+    request: Request,
+    flash: str | None = Query(default=None),
+    error: str | None = Query(default=None),
+    auth: AuthContext = Depends(require_web_auth),
+    db: Database[dict[str, Any]] = Depends(get_db),
+):
+    dash = get_security_dashboard(db, auth.user, current_session_id=auth.session.id)
+    return templates.TemplateResponse(
+        request,
+        "security.html",
+        {
+            "user": auth.user,
+            "active_nav": "security",
+            "csrf_token": auth.session.csrf_token,
+            "dash": dash,
+            "flash": flash,
+            "error": error,
+        },
+    )
+
+
+@router.post("/security/sessions/{session_id}/revoke")
+def security_revoke_session_submit(
+    session_id: str,
+    request: Request,
+    csrf_token: str = Form(default=""),
+    auth: AuthContext = Depends(require_web_auth),
+    db: Database[dict[str, Any]] = Depends(get_db),
+):
+    verify_csrf_for_form(request, auth.session, csrf_token)
+    revoke_single_session(db, user=auth.user, session_id=session_id, ip=client_ip(request))
+    return RedirectResponse(
+        url=f"/security?flash={quote('Session revoked.')}",
+        status_code=status.HTTP_303_SEE_OTHER,
+    )
+
+
+@router.get("/settings/mfa", response_class=HTMLResponse)
+def mfa_settings_page(
+    request: Request,
+    flash: str | None = Query(default=None),
+    error: str | None = Query(default=None),
+    auth: AuthContext = Depends(require_web_auth),
+):
+    return templates.TemplateResponse(
+        request,
+        "settings_mfa.html",
+        {
+            "user": auth.user,
+            "active_nav": "mfa",
+            "csrf_token": auth.session.csrf_token,
+            "setup_data": None,
+            "recovery_codes": None,
+            "flash": flash,
+            "error": error,
+        },
+    )
+
+
+@router.post("/settings/mfa/setup", response_class=HTMLResponse)
+def mfa_setup_submit(
+    request: Request,
+    csrf_token: str = Form(default=""),
+    auth: AuthContext = Depends(require_web_auth),
+    db: Database[dict[str, Any]] = Depends(get_db),
+):
+    verify_csrf_for_form(request, auth.session, csrf_token)
+    setup_data = begin_mfa_setup(db, auth.user)
+    return templates.TemplateResponse(
+        request,
+        "settings_mfa.html",
+        {
+            "user": auth.user,
+            "active_nav": "mfa",
+            "csrf_token": auth.session.csrf_token,
+            "setup_data": setup_data,
+            "recovery_codes": None,
+            "flash": "Scan this QR code with your authenticator app and enter the 6-digit code below.",
+            "error": None,
+        },
+    )
+
+
+@router.post("/settings/mfa/enable", response_class=HTMLResponse)
+def mfa_enable_submit(
+    request: Request,
+    csrf_token: str = Form(default=""),
+    code: str = Form(...),
+    auth: AuthContext = Depends(require_web_auth),
+    db: Database[dict[str, Any]] = Depends(get_db),
+):
+    verify_csrf_for_form(request, auth.session, csrf_token)
+    try:
+        recovery_codes = enable_mfa(db, auth.user, code=code, ip=client_ip(request))
+    except HTTPException as exc:
+        return RedirectResponse(
+            url=f"/settings/mfa?error={quote(str(exc.detail))}",
+            status_code=status.HTTP_303_SEE_OTHER,
+        )
+    refreshed = User.from_doc(db["users"].find_one({"_id": auth.user.id}))  # type: ignore[arg-type]
+    return templates.TemplateResponse(
+        request,
+        "settings_mfa.html",
+        {
+            "user": refreshed,
+            "active_nav": "mfa",
+            "csrf_token": auth.session.csrf_token,
+            "setup_data": None,
+            "recovery_codes": recovery_codes,
+            "flash": "MFA enabled! Save these single-use recovery codes in a safe place — they will not be shown again.",
+            "error": None,
+        },
+    )
+
+
+@router.post("/settings/mfa/disable")
+def mfa_disable_submit(
+    request: Request,
+    csrf_token: str = Form(default=""),
+    current_password: str = Form(...),
+    code: str = Form(...),
+    auth: AuthContext = Depends(require_web_auth),
+    db: Database[dict[str, Any]] = Depends(get_db),
+):
+    verify_csrf_for_form(request, auth.session, csrf_token)
+    try:
+        disable_mfa(db, auth.user, current_password=current_password, code=code, ip=client_ip(request))
+    except HTTPException as exc:
+        return RedirectResponse(
+            url=f"/settings/mfa?error={quote(str(exc.detail))}",
+            status_code=status.HTTP_303_SEE_OTHER,
+        )
+    return RedirectResponse(
+        url=f"/settings/mfa?flash={quote('MFA has been disabled.')}",
+        status_code=status.HTTP_303_SEE_OTHER,
+    )
+
+
+@router.get("/settings/notifications", response_class=HTMLResponse)
+def notification_settings_page(
+    request: Request,
+    flash: str | None = Query(default=None),
+    auth: AuthContext = Depends(require_web_auth),
+    db: Database[dict[str, Any]] = Depends(get_db),
+):
+    logs = list(db["notification_logs"].find({"user_id": auth.user.id}).sort("created_at", DESCENDING).limit(25))
+    return templates.TemplateResponse(
+        request,
+        "settings_notifications.html",
+        {
+            "user": auth.user,
+            "active_nav": "notifications",
+            "csrf_token": auth.session.csrf_token,
+            "event_labels": EVENT_LABELS,
+            "smtp_configured": settings.smtp_configured,
+            "logs": logs,
+            "flash": flash,
+        },
+    )
+
+
+@router.post("/settings/notifications")
+async def notification_settings_submit(
+    request: Request,
+    auth: AuthContext = Depends(require_web_auth),
+    db: Database[dict[str, Any]] = Depends(get_db),
+):
+    form = await request.form()
+    verify_csrf_for_form(request, auth.session, str(form.get("csrf_token", "")))
+    prefs = {key: (key in form) for key in DEFAULT_NOTIFICATION_PREFS}
+    update_notification_preferences(db, auth.user, prefs=prefs, ip=client_ip(request))
+    return RedirectResponse(
+        url=f"/settings/notifications?flash={quote('Notification preferences saved.')}",
+        status_code=status.HTTP_303_SEE_OTHER,
+    )
+
+
+@router.get("/settings/account", response_class=HTMLResponse)
+def account_settings_page(
+    request: Request,
+    flash: str | None = Query(default=None),
+    error: str | None = Query(default=None),
+    auth: AuthContext = Depends(require_web_auth),
+):
+    return templates.TemplateResponse(
+        request,
+        "settings_account.html",
+        {
+            "user": auth.user,
+            "active_nav": "account",
+            "csrf_token": auth.session.csrf_token,
+            "flash": flash,
+            "error": error,
+        },
+    )
+
+
+@router.post("/settings/account/profile")
+def account_profile_submit(
+    request: Request,
+    csrf_token: str = Form(default=""),
+    full_name: str = Form(...),
+    auth: AuthContext = Depends(require_web_auth),
+    db: Database[dict[str, Any]] = Depends(get_db),
+):
+    verify_csrf_for_form(request, auth.session, csrf_token)
+    try:
+        update_user_profile(db, auth.user, full_name=full_name, ip=client_ip(request))
+    except HTTPException as exc:
+        return RedirectResponse(
+            url=f"/settings/account?error={quote(str(exc.detail))}",
+            status_code=status.HTTP_303_SEE_OTHER,
+        )
+    return RedirectResponse(
+        url=f"/settings/account?flash={quote('Profile updated.')}",
+        status_code=status.HTTP_303_SEE_OTHER,
+    )
+
+
+@router.post("/settings/account/password")
+def account_password_submit(
+    request: Request,
+    csrf_token: str = Form(default=""),
+    current_password: str = Form(...),
+    new_password: str = Form(...),
+    auth: AuthContext = Depends(require_web_auth),
+    db: Database[dict[str, Any]] = Depends(get_db),
+):
+    verify_csrf_for_form(request, auth.session, csrf_token)
+    try:
+        change_user_password(
+            db,
+            auth.user,
+            current_session_id=auth.session.id,
+            current_password=current_password,
+            new_password=new_password,
+            ip=client_ip(request),
+        )
+    except HTTPException as exc:
+        return RedirectResponse(
+            url=f"/settings/account?error={quote(str(exc.detail))}",
+            status_code=status.HTTP_303_SEE_OTHER,
+        )
+    return RedirectResponse(
+        url=f"/settings/account?flash={quote('Password changed and other sessions revoked.')}",
+        status_code=status.HTTP_303_SEE_OTHER,
+    )
+
+
+@router.get("/settings/account/export")
+def account_export_download(
+    request: Request,
+    auth: AuthContext = Depends(require_web_auth),
+    db: Database[dict[str, Any]] = Depends(get_db),
+):
+    data = export_user_data(db, auth.user, ip=client_ip(request))
+    return Response(
+        content=json.dumps(data, indent=2),
+        media_type="application/json",
+        headers={"Content-Disposition": 'attachment; filename="trustvault-export.json"'},
+    )
+
+
+@router.post("/settings/account/deactivate")
+def account_deactivate_submit(
+    request: Request,
+    csrf_token: str = Form(default=""),
+    current_password: str = Form(...),
+    mfa_code: str = Form(default=""),
+    auth: AuthContext = Depends(require_web_auth),
+    db: Database[dict[str, Any]] = Depends(get_db),
+):
+    verify_csrf_for_form(request, auth.session, csrf_token)
+    try:
+        deactivate_account(
+            db,
+            auth.user,
+            current_password=current_password,
+            mfa_code=mfa_code or None,
+            ip=client_ip(request),
+        )
+    except HTTPException as exc:
+        return RedirectResponse(
+            url=f"/settings/account?error={quote(str(exc.detail))}",
+            status_code=status.HTTP_303_SEE_OTHER,
+        )
+    resp = RedirectResponse(
+        url=f"/login?flash={quote('Your account has been deactivated and all active shares revoked.')}",
+        status_code=status.HTTP_303_SEE_OTHER,
+    )
+    resp.delete_cookie(SESSION_COOKIE_NAME, path="/")
+    return resp
+
+
 @router.get("/audit", response_class=HTMLResponse)
 def audit_log_page(
     request: Request,
@@ -641,6 +1183,7 @@ def audit_log_page(
         "audit.html",
         {
             "user": auth.user,
+            "active_nav": "audit",
             "csrf_token": auth.session.csrf_token,
             "entries": entries,
             "chain_status": chain_status,

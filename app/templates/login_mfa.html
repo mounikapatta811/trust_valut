@@ -1,0 +1,21 @@
+{% extends "base.html" %}
+{% block title %}Two-Factor Verification — TrustVault{% endblock %}
+{% block content %}
+<div class="card auth-box">
+  <h1>Two-Factor Verification</h1>
+  <p class="muted" style="margin-bottom: 16px;">Enter the 6-digit code from your authenticator app or a single-use recovery code.</p>
+  {% if error %}
+    <div class="alert alert-error" role="alert">{{ error }}</div>
+  {% endif %}
+  <form method="post" action="/login/mfa" onsubmit="var b=this.querySelector('button[type=submit]'); b.disabled=true; b.textContent='Verifying...';">
+    <div class="form-group">
+      <label for="code">Authenticator or Recovery Code</label>
+      <input id="code" type="text" name="code" required autofocus autocomplete="one-time-code" placeholder="123456 or XXXXX-XXXXX">
+    </div>
+    <button type="submit" class="btn" style="width: 100%;">Verify &amp; Sign In</button>
+  </form>
+  <p class="muted" style="margin-top: 14px; text-align: center;">
+    <a href="/login">Back to Sign In</a>
+  </p>
+</div>
+{% endblock %}

@@ -4,21 +4,21 @@
 <div class="card-header">
   <div>
     <h1>My Documents</h1>
-    <p class="muted">Documents are private by default until you explicitly share them.</p>
+    <p class="muted">Documents are private by default until explicitly shared. Search and filter strictly within your authorized documents.</p>
   </div>
-  <a href="/audit" class="btn btn-secondary">View Audit Trail</a>
+  <a href="/trash" class="btn btn-secondary">Trash</a>
 </div>
 
 {% if flash %}
-  <div class="alert alert-success">{{ flash }}</div>
+  <div class="alert alert-success" role="status">{{ flash }}</div>
 {% endif %}
 {% if error %}
-  <div class="alert alert-error">{{ error }}</div>
+  <div class="alert alert-error" role="alert">{{ error }}</div>
 {% endif %}
 
 <div class="card">
   <h2>Upload Confidential Document</h2>
-  <form method="post" action="/documents/upload" enctype="multipart/form-data">
+  <form method="post" action="/documents/upload" enctype="multipart/form-data" onsubmit="var b=this.querySelector('button[type=submit]'); b.disabled=true; b.textContent='Uploading & Scanning...';">
     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
     <div class="grid-2">
       <div class="form-group">
@@ -30,21 +30,94 @@
         <input id="file" type="file" name="file" required>
       </div>
     </div>
+    <div class="grid-2">
+      <div class="form-group">
+        <label for="up_category">Category (optional)</label>
+        <input id="up_category" type="text" name="category" placeholder="e.g., Finance, Legal, HR">
+      </div>
+      <div class="form-group">
+        <label for="up_tags">Tags (comma-separated, optional)</label>
+        <input id="up_tags" type="text" name="tags" placeholder="e.g., confidential, q4, board">
+      </div>
+    </div>
     <button type="submit" class="btn">Upload Private Document</button>
   </form>
 </div>
 
 <div class="card">
+  <h2>Search &amp; Filter Documents</h2>
+  <form method="get" action="/documents">
+    <input type="hidden" name="tab" value="{{ tab }}">
+    <div class="grid-4">
+      <div class="form-group">
+        <label for="q">Title or Filename</label>
+        <input id="q" type="text" name="q" value="{{ filters.q }}" placeholder="Search...">
+      </div>
+      <div class="form-group">
+        <label for="category">Category</label>
+        <input id="category" type="text" name="category" value="{{ filters.category }}" placeholder="e.g., Legal">
+      </div>
+      <div class="form-group">
+        <label for="tag">Tag</label>
+        <input id="tag" type="text" name="tag" value="{{ filters.tag }}" placeholder="e.g., q4">
+      </div>
+      <div class="form-group">
+        <label for="file_type">File Type / Ext</label>
+        <input id="file_type" type="text" name="file_type" value="{{ filters.file_type }}" placeholder="pdf, txt, png">
+      </div>
+    </div>
+    <div class="grid-4">
+      <div class="form-group">
+        <label for="owner_email">Owner Email (Shared)</label>
+        <input id="owner_email" type="text" name="owner_email" value="{{ filters.owner_email }}" placeholder="owner@company.com">
+      </div>
+      <div class="form-group">
+        <label for="permission">Permission</label>
+        <select id="permission" name="permission">
+          <option value="">All</option>
+          <option value="view" {% if filters.permission == 'view' %}selected{% endif %}>View Only</option>
+          <option value="download" {% if filters.permission == 'download' %}selected{% endif %}>Can Download</option>
+        </select>
+      </div>
+      <div class="form-group">
+        <label for="date_from">Uploaded After</label>
+        <input id="date_from" type="date" name="date_from" value="{{ filters.date_from }}">
+      </div>
+      <div class="form-group">
+        <label for="sort">Sort By</label>
+        <select id="sort" name="sort">
+          <option value="newest" {% if filters.sort == 'newest' %}selected{% endif %}>Newest First</option>
+          <option value="oldest" {% if filters.sort == 'oldest' %}selected{% endif %}>Oldest First</option>
+          <option value="filename" {% if filters.sort == 'filename' %}selected{% endif %}>Filename (A-Z)</option>
+        </select>
+      </div>
+    </div>
+    <div style="display: flex; gap: 10px;">
+      <button type="submit" class="btn btn-sm">Apply Filters</button>
+      <a href="/documents" class="btn btn-secondary btn-sm">Clear</a>
+    </div>
+  </form>
+</div>
+
+<div class="tabs" role="tablist" aria-label="Document views">
+  <a href="/documents?tab=all&q={{ filters.q|urlencode }}&sort={{ filters.sort }}" class="tab-link {% if tab == 'all' %}active{% endif %}">All ({{ owned_res.total + shared_res.total }})</a>
+  <a href="/documents?tab=owned&q={{ filters.q|urlencode }}&sort={{ filters.sort }}" class="tab-link {% if tab == 'owned' %}active{% endif %}">Owned Documents ({{ owned_res.total }})</a>
+  <a href="/documents?tab=shared&q={{ filters.q|urlencode }}&sort={{ filters.sort }}" class="tab-link {% if tab == 'shared' %}active{% endif %}">Shared With Me ({{ shared_res.total }})</a>
+</div>
+
+{% if tab in ('all', 'owned') %}
+<div class="card">
   <div class="card-header">
-    <h2>Documents I Own ({{ owned|length }})</h2>
+    <h2>Documents I Own ({{ owned_res.total }})</h2>
   </div>
   {% if owned %}
     <div class="table-wrap">
       <table>
         <thead>
           <tr>
-            <th>Title</th>
+            <th>Title &amp; Tags</th>
             <th>Filename</th>
+            <th>Category</th>
             <th>Size</th>
             <th>Uploaded (UTC)</th>
             <th>Actions</th>
@@ -56,9 +129,14 @@
               <td>
                 <a href="/documents/{{ doc.id }}"><strong>{{ doc.title }}</strong></a>
                 <span class="badge badge-info">v{{ doc.current_version }}</span>
-                <div><span class="mono muted">{{ doc.id }}</span></div>
+                <div>
+                  {% for t in doc.tags %}
+                    <span class="badge badge-tag">#{{ t }}</span>
+                  {% endfor %}
+                </div>
               </td>
               <td>{{ doc.original_filename }}</td>
+              <td class="muted">{{ doc.category or '-' }}</td>
               <td>{{ doc.size_bytes|format_bytes }}</td>
               <td class="muted">{{ doc.created_at.strftime('%Y-%m-%d %H:%M') }}</td>
               <td>
@@ -70,21 +148,34 @@
         </tbody>
       </table>
     </div>
+    {% if tab == 'owned' and owned_res.total_pages > 1 %}
+      <div style="margin-top: 12px; display: flex; gap: 8px; align-items: center;">
+        <span class="muted">Page {{ owned_res.page }} of {{ owned_res.total_pages }}</span>
+        {% if owned_res.page > 1 %}
+          <a href="/documents?tab=owned&page={{ owned_res.page - 1 }}&q={{ filters.q|urlencode }}&sort={{ filters.sort }}" class="btn btn-secondary btn-sm">Prev</a>
+        {% endif %}
+        {% if owned_res.page < owned_res.total_pages %}
+          <a href="/documents?tab=owned&page={{ owned_res.page + 1 }}&q={{ filters.q|urlencode }}&sort={{ filters.sort }}" class="btn btn-secondary btn-sm">Next</a>
+        {% endif %}
+      </div>
+    {% endif %}
   {% else %}
-    <p class="muted">You haven't uploaded any documents yet.</p>
+    <div class="empty-state">No owned documents match your current filters.</div>
   {% endif %}
 </div>
+{% endif %}
 
+{% if tab in ('all', 'shared') %}
 <div class="card">
   <div class="card-header">
-    <h2>Shared With Me ({{ shared|length }})</h2>
+    <h2>Shared With Me ({{ shared_res.total }})</h2>
   </div>
   {% if shared %}
     <div class="table-wrap">
       <table>
         <thead>
           <tr>
-            <th>Title</th>
+            <th>Title &amp; Tags</th>
             <th>Owner</th>
             <th>Permission</th>
             <th>Expires (UTC)</th>
@@ -100,7 +191,7 @@
                 <span class="badge badge-info">v{{ item.document.current_version }}</span>
                 <div class="muted">{{ item.document.original_filename }}</div>
               </td>
-              <td>{{ item.owner.email }}</td>
+              <td>{{ item.owner_email }}</td>
               <td>
                 {% if item.permission == 'download' %}
                   <span class="badge badge-download">Can Download</span>
@@ -127,8 +218,20 @@
         </tbody>
       </table>
     </div>
+    {% if tab == 'shared' and shared_res.total_pages > 1 %}
+      <div style="margin-top: 12px; display: flex; gap: 8px; align-items: center;">
+        <span class="muted">Page {{ shared_res.page }} of {{ shared_res.total_pages }}</span>
+        {% if shared_res.page > 1 %}
+          <a href="/documents?tab=shared&page={{ shared_res.page - 1 }}&q={{ filters.q|urlencode }}&sort={{ filters.sort }}" class="btn btn-secondary btn-sm">Prev</a>
+        {% endif %}
+        {% if shared_res.page < shared_res.total_pages %}
+          <a href="/documents?tab=shared&page={{ shared_res.page + 1 }}&q={{ filters.q|urlencode }}&sort={{ filters.sort }}" class="btn btn-secondary btn-sm">Next</a>
+        {% endif %}
+      </div>
+    {% endif %}
   {% else %}
-    <p class="muted">No documents are currently shared with you.</p>
+    <div class="empty-state">No shared documents match your current filters.</div>
   {% endif %}
 </div>
+{% endif %}
 {% endblock %}

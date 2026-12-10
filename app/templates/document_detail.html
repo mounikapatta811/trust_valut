@@ -17,6 +17,11 @@
       <span class="badge badge-view">View Only</span>
     {% endif %}
 
+    <form method="post" action="/documents/{{ doc.id }}/verify" class="inline-form">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <button type="submit" class="btn btn-secondary btn-sm">Verify Integrity</button>
+    </form>
+
     {% if can_download %}
       <a href="/documents/{{ doc.id }}/download" class="btn">Download Latest</a>
     {% else %}
@@ -26,10 +31,10 @@
 </div>
 
 {% if flash %}
-  <div class="alert alert-success">{{ flash }}</div>
+  <div class="alert alert-success" role="status">{{ flash }}</div>
 {% endif %}
 {% if error %}
-  <div class="alert alert-error">{{ error }}</div>
+  <div class="alert alert-error" role="alert">{{ error }}</div>
 {% endif %}
 
 <div class="card">
@@ -39,7 +44,7 @@
       <strong>{{ doc.original_filename }}</strong>
     </div>
     <div>
-      <div class="muted">Owner</div>
+      <div class="muted">Owner (Attributed via Audit Trail)</div>
       <strong>{{ owner.email }}</strong>
     </div>
     <div>
@@ -48,8 +53,16 @@
     </div>
   </div>
   <div style="margin-top: 12px;">
+    <span class="muted">Category:</span> <strong>{{ doc.category or 'Uncategorized' }}</strong> &middot;
+    <span class="muted">Tags:</span>
+    {% if doc.tags %}
+      {% for t in doc.tags %}<span class="badge badge-tag">#{{ t }}</span> {% endfor %}
+    {% else %}
+      <span class="muted">None</span>
+    {% endif %}
+    <br>
     <span class="muted">Document ID:</span> <span class="mono">{{ doc.id }}</span><br>
-    <span class="muted">SHA-256:</span> <span class="mono">{{ doc.sha256_digest }}</span>
+    <span class="muted">SHA-256 Checksum (verified on every read):</span> <span class="mono">{{ doc.sha256_digest }}</span>
   </div>
 </div>
 
@@ -88,6 +101,7 @@
           <th>Version</th>
           <th>Filename</th>
           <th>Size</th>
+          <th>SHA-256</th>
           <th>Note</th>
           <th>Uploaded (UTC)</th>
           <th>Actions</th>
@@ -99,6 +113,7 @@
             <td><span class="badge badge-info">v{{ ver.version_number }}</span></td>
             <td>{{ ver.original_filename }}</td>
             <td>{{ ver.size_bytes|format_bytes }}</td>
+            <td class="mono muted">{{ ver.sha256_digest[:12] }}&hellip;</td>
             <td class="muted">{{ ver.comment or '-' }}</td>
             <td class="muted">{{ ver.created_at.strftime('%Y-%m-%d %H:%M') }}</td>
             <td>
@@ -149,13 +164,33 @@
     </div>
 
     <div class="card">
-      <h2>Danger Zone</h2>
-      <p class="muted" style="margin-bottom: 14px;">
-        Deleting removes the file and all versions from active access immediately and revokes all shares while preserving the audit trail.
-      </p>
-      <form method="post" action="/documents/{{ doc.id }}/delete" onsubmit="return confirm('Delete this document permanently from active access?');">
+      <h2>Organize &amp; Trash</h2>
+      <form method="post" action="/documents/{{ doc.id }}/metadata" style="margin-bottom: 16px;">
         <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-        <button type="submit" class="btn btn-danger">Delete Document</button>
+        <div class="form-group">
+          <label for="meta_title">Title</label>
+          <input id="meta_title" type="text" name="title" value="{{ doc.title }}">
+        </div>
+        <div class="grid-2">
+          <div class="form-group">
+            <label for="meta_cat">Category</label>
+            <input id="meta_cat" type="text" name="category" value="{{ doc.category or '' }}">
+          </div>
+          <div class="form-group">
+            <label for="meta_tags">Tags (comma-separated)</label>
+            <input id="meta_tags" type="text" name="tags" value="{{ doc.tags|join(', ') }}">
+          </div>
+        </div>
+        <button type="submit" class="btn btn-secondary btn-sm">Save Metadata</button>
+      </form>
+
+      <hr style="border: 0; border-top: 1px solid var(--border); margin: 14px 0;">
+      <p class="muted" style="margin-bottom: 10px;">
+        Moving to Trash immediately revokes all shares and blocks access; you can restore it later from Trash.
+      </p>
+      <form method="post" action="/documents/{{ doc.id }}/delete" onsubmit="return confirm('Move this document to Trash and revoke all active shares?');">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <button type="submit" class="btn btn-danger btn-sm">Move to Trash</button>
       </form>
     </div>
   </div>
@@ -199,17 +234,17 @@
                 </td>
                 <td>
                   <div class="share-link-box">
-                    <input type="text" readonly class="share-link-input" value="/s/{{ share.share_token }}">
+                    <input type="text" readonly aria-label="Direct share link" class="share-link-input" value="/s/{{ share.share_token }}">
                   </div>
                 </td>
                 <td>
                   <form method="post" action="/documents/{{ doc.id }}/shares/{{ share.id }}/update" style="display: flex; gap: 6px; align-items: center;">
                     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-                    <select name="permission" style="width: auto; padding: 4px 6px; font-size: 0.8rem;">
+                    <select name="permission" aria-label="Updated permission" style="width: auto; padding: 4px 6px; font-size: 0.8rem;">
                       <option value="view" {% if share.permission == 'view' %}selected{% endif %}>View</option>
                       <option value="download" {% if share.permission == 'download' %}selected{% endif %}>Download</option>
                     </select>
-                    <select name="expiry_action" style="width: auto; padding: 4px 6px; font-size: 0.8rem;">
+                    <select name="expiry_action" aria-label="Updated expiration" style="width: auto; padding: 4px 6px; font-size: 0.8rem;">
                       <option value="keep">Keep Expiry</option>
                       <option value="never">Never Expire</option>
                       <option value="1">+1h</option>
@@ -232,7 +267,7 @@
         </table>
       </div>
     {% else %}
-      <p class="muted">Private — not shared with anyone.</p>
+      <div class="empty-state">Private — not shared with anyone.</div>
     {% endif %}
   </div>
 
@@ -269,7 +304,7 @@
         </table>
       </div>
     {% else %}
-      <p class="muted">No audit entries yet.</p>
+      <div class="empty-state">No audit entries yet.</div>
     {% endif %}
   </div>
 {% endif %}

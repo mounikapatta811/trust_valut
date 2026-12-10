@@ -9,15 +9,20 @@
 <body>
   <header class="topbar">
     <div class="topbar-inner">
-      <a href="/" class="brand">
-        <span class="brand-shield">&#x1F512;</span>
-        <span>TrustVault</span>
-      </a>
-      <nav class="nav-links">
+      <div style="display: flex; align-items: center; gap: 10px;">
         {% if user is defined and user %}
-          <a href="/documents" class="nav-link">My Documents</a>
-          <a href="/audit" class="nav-link">Audit Trail</a>
-          <span class="user-pill">{{ user.email }} ({{ user.role }})</span>
+          <button type="button" class="btn btn-secondary btn-sm mobile-menu-btn" aria-label="Toggle navigation menu" onclick="document.getElementById('tv-sidebar').classList.toggle('open')">
+            Menu
+          </button>
+        {% endif %}
+        <a href="/" class="brand">
+          <span class="brand-shield">&#x1F512;</span>
+          <span>TrustVault</span>
+        </a>
+      </div>
+      <nav class="nav-links" aria-label="Top utility navigation">
+        {% if user is defined and user %}
+          <span class="user-pill">{{ user.email }} ({{ user.role }}){% if user.mfa_enabled %} &middot; MFA{% endif %}</span>
           <form action="/logout-all" method="post" class="inline-form">
             <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
             <button type="submit" class="btn btn-secondary btn-sm" title="Invalidate all active sessions across devices">Log Out All</button>
@@ -34,8 +39,30 @@
     </div>
   </header>
 
-  <main class="container">
-    {% block content %}{% endblock %}
-  </main>
+  {% if user is defined and user %}
+    <div class="workspace-shell">
+      <aside id="tv-sidebar" class="sidebar" aria-label="Workspace navigation">
+        <div class="sidebar-section">Documents</div>
+        <a href="/documents" class="sidebar-link {% if active_nav == 'documents' %}active{% endif %}">My Documents</a>
+        <a href="/trash" class="sidebar-link {% if active_nav == 'trash' %}active{% endif %}">Trash &amp; Recovery</a>
+
+        <div class="sidebar-section">Security &amp; Audit</div>
+        <a href="/security" class="sidebar-link {% if active_nav == 'security' %}active{% endif %}">Security Dashboard</a>
+        <a href="/audit" class="sidebar-link {% if active_nav == 'audit' %}active{% endif %}">Audit Trail</a>
+
+        <div class="sidebar-section">Settings</div>
+        <a href="/settings/mfa" class="sidebar-link {% if active_nav == 'mfa' %}active{% endif %}">MFA (2FA)</a>
+        <a href="/settings/notifications" class="sidebar-link {% if active_nav == 'notifications' %}active{% endif %}">Notifications</a>
+        <a href="/settings/account" class="sidebar-link {% if active_nav == 'account' %}active{% endif %}">Account &amp; Export</a>
+      </aside>
+      <main class="main-content">
+        {% block content %}{% endblock %}
+      </main>
+    </div>
+  {% else %}
+    <main class="container">
+      {% block guest_content %}{{ self.content() }}{% endblock %}
+    </main>
+  {% endif %}
 </body>
 </html>

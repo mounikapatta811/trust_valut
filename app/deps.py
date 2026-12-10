@@ -32,7 +32,10 @@ def get_optional_auth(
     user_raw = db["users"].find_one({"_id": session_row.user_id})
     if user_raw is None:
         return None
-    return AuthContext(user=User.from_doc(user_raw), session=session_row)
+    user = User.from_doc(user_raw)
+    if not user.is_active:
+        return None
+    return AuthContext(user=user, session=session_row)
 
 
 def require_api_auth(

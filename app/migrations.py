@@ -78,25 +78,14 @@ def run_migrations(db: Database[dict[str, Any]] | None = None) -> list[str]:
             unique=True,
             name="uq_doc_versions_storage_key",
         )
-        target_db["document_shares"].create_index(
-            [("expires_at", ASCENDING)],
-            name="ix_shares_expires_at",
-        )
-        target_db["login_attempts"].create_index(
-            [("key", ASCENDING)],
-            unique=True,
-            name="uq_login_attempt_key",
-        )
+        target_db["document_shares"].create_index([("expires_at", ASCENDING)], name="ix_shares_expires_at")
+        target_db["login_attempts"].create_index([("key", ASCENDING)], unique=True, name="uq_login_attempt_key")
         target_db["password_reset_tokens"].create_index(
             [("token_hash", ASCENDING)],
             unique=True,
             name="uq_pwd_reset_token_hash",
         )
-        target_db["password_reset_tokens"].create_index(
-            [("user_id", ASCENDING)],
-            name="ix_pwd_reset_user_id",
-        )
-        # Backfill current_version=1 on any pre-existing documents
+        target_db["password_reset_tokens"].create_index([("user_id", ASCENDING)], name="ix_pwd_reset_user_id")
         target_db["documents"].update_many(
             {"current_version": {"$exists": False}},
             {"$set": {"current_version": 1}},
@@ -104,6 +93,32 @@ def run_migrations(db: Database[dict[str, Any]] | None = None) -> list[str]:
         _mark_applied(
             "0002_phase2_to_4_indexes",
             "Add indexes for document_versions, share expiration, login rate limits, and password resets",
+        )
+
+    if not _already_applied("0003_mfa_search_trash_notifications"):
+        target_db["mfa_challenges"].create_index([("token_hash", ASCENDING)], unique=True, name="uq_mfa_challenge_token")
+        target_db["mfa_challenges"].create_index([("expires_at", ASCENDING)], name="ix_mfa_challenge_expires")
+        target_db["notification_logs"].create_index(
+            [("user_id", ASCENDING), ("created_at", DESCENDING)],
+            name="ix_notifications_user_created",
+        )
+        target_db["documents"].create_index([("category", ASCENDING)], name="ix_documents_category")
+        target_db["documents"].create_index([("tags", ASCENDING)], name="ix_documents_tags")
+        target_db["documents"].create_index(
+            [("owner_id", ASCENDING), ("deleted_at", ASCENDING), ("permanently_deleted_at", ASCENDING)],
+            name="ix_documents_trash",
+        )
+        target_db["users"].update_many(
+            {"is_active": {"$exists": False}},
+            {"$set": {"is_active": True, "mfa_enabled": False}},
+        )
+        target_db["documents"].update_many(
+            {"tags": {"$exists": False}},
+            {"$set": {"tags": [], "category": None, "permanently_deleted_at": None}},
+        )
+        _mark_applied(
+            "0003_mfa_search_trash_notifications",
+            "Add indexes for MFA challenges, notification logs, document tags/category, and trash recovery",
         )
 
     return applied

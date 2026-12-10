@@ -30,20 +30,29 @@ class Settings(BaseSettings):
     login_ip_max_attempts: int = 25
     login_lockout_minutes: int = 15
 
-    # Phase 1 (G5): Audit integrity & external immutable anchoring
+    # MFA & Notifications
+    mfa_issuer_name: str = "TrustVault"
+    mfa_challenge_ttl_minutes: int = 5
+    share_expiring_soon_hours: int = 24
+
+    # Audit integrity & external immutable anchoring
     audit_anchor_path: str = "./storage/audit_anchors.jsonl"
     audit_anchor_secret: str = ""
     audit_anchor_interval: int = 5
     audit_anchor_webhook_url: str = ""
     audit_verify_interval_seconds: int = 300
 
-    # Phase 2: Optional malware scanner ("builtin" | "clamav" | "webhook" | "disabled")
+    # Encrypted backups
+    backup_encryption_key: str = ""
+    backup_dir: str = "./storage/backups"
+
+    # Malware scanner ("builtin" | "clamav" | "webhook" | "disabled")
     malware_scanner_mode: str = "builtin"
     clamav_host: str = ""
     clamav_port: int = 3310
     malware_scanner_url: str = ""
 
-    # Phase 3: Optional SMTP for password reset
+    # SMTP for password reset & notifications
     smtp_host: str = ""
     smtp_port: int = 587
     smtp_user: str = ""
@@ -63,6 +72,10 @@ class Settings(BaseSettings):
     @property
     def anchor_path(self) -> Path:
         return Path(self.audit_anchor_path).resolve()
+
+    @property
+    def backup_path(self) -> Path:
+        return Path(self.backup_dir).resolve()
 
     @property
     def effective_anchor_secret(self) -> str:

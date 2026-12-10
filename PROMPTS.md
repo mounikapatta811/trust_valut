@@ -147,3 +147,22 @@ The initial global `HTTPException` handler in `app/main.py` constructed `JSONRes
 - Updated `handle_http_exception` in `app/main.py` to forward `headers=exc.headers`.
 - Implemented external HMAC-signed hash anchoring (`write_external_anchor`, `verify_audit_chain` cross-checks, periodic `_periodic_audit_verifier`, and optional `AUDIT_ANCHOR_WEBHOOK_URL`) in `app/audit.py`.
 - Added Phase 2 file validation (`app/file_security.py`), Phase 3 auth hardening (`app/security.py`), and Phase 4 share expiry/management/versioning (`app/services.py`, `app/routes_api.py`, `app/routes_web.py`), verified by 15 passing tests in `tests/test_trustvault_security.py`.
+- **Commit:** [`72dac98`](../../commit/72dac98)
+
+---
+
+## Entry 9 — 2026-12-11 — Full Feature Expansion (MFA, Notifications, Search, Trash, Integrity, Backup)
+**Prompt / Goal:**  
+Integrate TOTP MFA with recovery codes, preference-based email notifications, authorized search/tags/pagination, Trash & recovery, Security Dashboard, pre-serve SHA-256 checksum verification, self-service data export, account deactivation, encrypted backup/restore, and a responsive sidebar UI.
+
+**What the AI produced first:**  
+An initial draft stored raw TOTP secrets in MongoDB, omitted `is_active` checks in `get_optional_auth`, and restored backups directly into `settings.mongodb_db`.
+
+**What was wrong with it:**  
+1. **Plaintext MFA secrets & stale deactivated sessions:** Storing raw TOTP seeds risks compromise if MongoDB is read, and checking `is_active` only at login leaves active sessions alive after deactivation until expiry.
+2. **Unsafe backup restore default:** Restoring into the active database risks overwriting production data during recovery drills.
+
+**What I did instead:**  
+- Encrypted TOTP secrets at rest with Fernet (`app/mfa.py`) and hashed single-use recovery codes with SHA-256 + atomic `$pull` consumption.
+- Enforced `user.is_active` inside `get_optional_auth` (`app/deps.py`) and revoked all sessions & active shares immediately inside `deactivate_account`.
+- Required an explicit separate `--target-db` in `app/backup.py` (refusing `settings.mongodb_db`), verifying both restored SHA-256 checksums and the hash-chained audit trail across 23 passing automated tests.

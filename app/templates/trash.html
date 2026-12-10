@@ -1,0 +1,63 @@
+{% extends "base.html" %}
+{% block title %}Trash &amp; Recovery — TrustVault{% endblock %}
+{% block content %}
+<div class="card-header">
+  <div>
+    <h1>Trash &amp; Recovery</h1>
+    <p class="muted">Trashed documents are inaccessible through all links and share tokens. Restore or permanently purge them here; audit history is always preserved.</p>
+  </div>
+  <a href="/documents" class="btn btn-secondary">Back to Documents</a>
+</div>
+
+{% if flash %}
+  <div class="alert alert-success" role="status">{{ flash }}</div>
+{% endif %}
+{% if error %}
+  <div class="alert alert-error" role="alert">{{ error }}</div>
+{% endif %}
+
+<div class="card">
+  {% if trashed %}
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Title</th>
+            <th>Filename</th>
+            <th>Version</th>
+            <th>Size</th>
+            <th>Deleted (UTC)</th>
+            <th>Actions</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for doc in trashed %}
+            <tr>
+              <td>
+                <strong>{{ doc.title }}</strong>
+                <div class="mono muted">{{ doc.id }}</div>
+              </td>
+              <td>{{ doc.original_filename }}</td>
+              <td><span class="badge badge-info">v{{ doc.current_version }}</span></td>
+              <td>{{ doc.size_bytes|format_bytes }}</td>
+              <td class="muted">{{ doc.deleted_at.strftime('%Y-%m-%d %H:%M') if doc.deleted_at else '-' }}</td>
+              <td style="display: flex; gap: 8px;">
+                <form method="post" action="/documents/{{ doc.id }}/restore" class="inline-form">
+                  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                  <button type="submit" class="btn btn-sm">Restore</button>
+                </form>
+                <form method="post" action="/documents/{{ doc.id }}/permanent-delete" class="inline-form" onsubmit="return confirm('Permanently purge file contents? Audit logs will remain intact.');">
+                  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                  <button type="submit" class="btn btn-danger btn-sm">Delete Permanently</button>
+                </form>
+              </td>
+            </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  {% else %}
+    <div class="empty-state">Trash is empty.</div>
+  {% endif %}
+</div>
+{% endblock %}

@@ -1,0 +1,200 @@
+{% extends "base.html" %}
+{% block title %}Security Dashboard — TrustVault{% endblock %}
+{% block content %}
+<div class="card-header">
+  <div>
+    <h1>Security Dashboard</h1>
+    <p class="muted">Live security posture, active sessions, share expirations, and audit integrity.</p>
+  </div>
+  <a href="/settings/mfa" class="btn btn-secondary">{% if dash.mfa_enabled %}Manage MFA{% else %}Enable MFA{% endif %}</a>
+</div>
+
+{% if flash %}
+  <div class="alert alert-success" role="status">{{ flash }}</div>
+{% endif %}
+{% if error %}
+  <div class="alert alert-error" role="alert">{{ error }}</div>
+{% endif %}
+
+<div class="grid-4" style="margin-bottom: 20px;">
+  <div class="stat-card">
+    <div class="muted">MFA Protection</div>
+    <div class="stat-value">
+      {% if dash.mfa_enabled %}
+        <span class="badge badge-download">Enabled</span>
+      {% else %}
+        <span class="badge badge-view">Disabled</span>
+      {% endif %}
+    </div>
+  </div>
+  <div class="stat-card">
+    <div class="muted">Audit Chain</div>
+    <div class="stat-value">
+      {% if dash.audit_status.valid %}
+        <span class="badge badge-download">Verified</span>
+      {% else %}
+        <span class="badge badge-danger">Tamper Alert</span>
+      {% endif %}
+    </div>
+  </div>
+  <div class="stat-card">
+    <div class="muted">Active Sessions</div>
+    <div class="stat-value">{{ dash.active_sessions|length }}</div>
+  </div>
+  <div class="stat-card">
+    <div class="muted">Failed Logins / Denials</div>
+    <div class="stat-value">{{ dash.failed_login_count }} / {{ dash.unauthorized_attempts|length }}</div>
+  </div>
+</div>
+
+{% if dash.expiring_shares %}
+  <div class="alert alert-warning">
+    <strong>Expiring Soon:</strong> {{ dash.expiring_shares|length }} share(s) expire within the next 24 hours.
+  </div>
+{% endif %}
+
+{% if dash.admin_summary %}
+  <div class="card">
+    <h2>Administrator System Overview</h2>
+    <div class="grid-4">
+      <div class="stat-card"><div class="muted">Total Users</div><div class="stat-value">{{ dash.admin_summary.total_users }}</div></div>
+      <div class="stat-card"><div class="muted">Active Users</div><div class="stat-value">{{ dash.admin_summary.active_users }}</div></div>
+      <div class="stat-card"><div class="muted">Active Docs</div><div class="stat-value">{{ dash.admin_summary.total_active_documents }}</div></div>
+      <div class="stat-card"><div class="muted">Total Audit Logs</div><div class="stat-value">{{ dash.admin_summary.total_audit_entries }}</div></div>
+    </div>
+  </div>
+{% endif %}
+
+<div class="card">
+  <h2>Active Sessions ({{ dash.active_sessions|length }})</h2>
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>Session</th>
+          <th>IP Address</th>
+          <th>User Agent</th>
+          <th>Last Active (UTC)</th>
+          <th>Expires (UTC)</th>
+          <th>Revoke</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for s in dash.active_sessions %}
+          <tr>
+            <td>
+              <span class="mono">{{ s.id[:10] }}&hellip;</span>
+              {% if s.is_current %}<span class="badge badge-owner">Current</span>{% endif %}
+            </td>
+            <td class="mono">{{ s.ip_address }}</td>
+            <td class="muted">{{ s.user_agent[:48] }}</td>
+            <td class="muted">{{ s.last_seen_at.strftime('%Y-%m-%d %H:%M') if s.last_seen_at else '-' }}</td>
+            <td class="muted">{{ s.expires_at.strftime('%Y-%m-%d %H:%M') }}</td>
+            <td>
+              <form method="post" action="/security/sessions/{{ s.id }}/revoke" class="inline-form">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <button type="submit" class="btn btn-danger btn-sm">Revoke</button>
+              </form>
+            </td>
+          </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+
+<div class="grid-2">
+  <div class="card">
+    <h2>Active &amp; Expiring Shares ({{ dash.active_shares|length }})</h2>
+    {% if dash.active_shares %}
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Document</th><th>Recipient</th><th>Perm</th><th>Expires</th></tr></thead>
+          <tbody>
+            {% for sh in dash.active_shares %}
+              <tr>
+                <td><a href="/documents/{{ sh.document_id }}">{{ sh.document_title }}</a></td>
+                <td>{{ sh.recipient_email }}</td>
+                <td><span class="badge badge-info">{{ sh.permission }}</span></td>
+                <td class="muted">{{ sh.expires_at.strftime('%Y-%m-%d %H:%M') if sh.expires_at else 'Never' }}</td>
+              </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    {% else %}
+      <div class="empty-state">No active shares on your documents.</div>
+    {% endif %}
+  </div>
+
+  <div class="card">
+    <h2>Unauthorized Access Attempts ({{ dash.unauthorized_attempts|length }})</h2>
+    {% if dash.unauthorized_attempts %}
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>When</th><th>Actor</th><th>Document</th><th>IP</th></tr></thead>
+          <tbody>
+            {% for e in dash.unauthorized_attempts %}
+              <tr>
+                <td class="mono muted">{{ e.created_at[:19] }}</td>
+                <td>{{ e.actor_email }}</td>
+                <td>{{ e.document_title or '-' }}</td>
+                <td class="mono muted">{{ e.ip_address or '-' }}</td>
+              </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    {% else %}
+      <div class="empty-state">No unauthorized access attempts recorded.</div>
+    {% endif %}
+  </div>
+</div>
+
+<div class="grid-2">
+  <div class="card">
+    <h2>Recent Account Activity</h2>
+    {% if dash.account_activity %}
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>When</th><th>Action</th><th>IP</th></tr></thead>
+          <tbody>
+            {% for e in dash.account_activity %}
+              <tr>
+                <td class="mono muted">{{ e.created_at[:19] }}</td>
+                <td><span class="badge badge-info">{{ e.action }}</span></td>
+                <td class="mono muted">{{ e.ip_address or '-' }}</td>
+              </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    {% else %}
+      <div class="empty-state">No account activity yet.</div>
+    {% endif %}
+  </div>
+
+  <div class="card">
+    <h2>Recent Document Access Events</h2>
+    {% if dash.doc_access_events %}
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>When</th><th>Actor</th><th>Action</th><th>Document</th></tr></thead>
+          <tbody>
+            {% for e in dash.doc_access_events %}
+              <tr>
+                <td class="mono muted">{{ e.created_at[:19] }}</td>
+                <td>{{ e.actor_email }}</td>
+                <td><span class="badge badge-info">{{ e.action }}</span></td>
+                <td>{{ e.document_title or '-' }}</td>
+              </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    {% else %}
+      <div class="empty-state">No document access events yet.</div>
+    {% endif %}
+  </div>
+</div>
+{% endblock %}

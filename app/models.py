@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
 
@@ -20,6 +20,16 @@ def as_utc(dt: datetime) -> datetime:
     return dt.astimezone(timezone.utc)
 
 
+DEFAULT_NOTIFICATION_PREFS: dict[str, bool] = {
+    "share_granted": True,
+    "permission_changed": True,
+    "access_revoked": True,
+    "share_expiring": True,
+    "version_uploaded": True,
+    "suspicious_login": True,
+}
+
+
 @dataclass
 class User:
     id: str
@@ -28,9 +38,21 @@ class User:
     password_hash: str
     role: str
     created_at: datetime
+    is_active: bool = True
+    deactivated_at: datetime | None = None
+    mfa_enabled: bool = False
+    mfa_secret_enc: str | None = None
+    mfa_pending_secret_enc: str | None = None
+    mfa_recovery_hashes: list[str] = field(default_factory=list)
+    notification_prefs: dict[str, bool] = field(default_factory=lambda: dict(DEFAULT_NOTIFICATION_PREFS))
 
     @classmethod
     def from_doc(cls, doc: dict[str, Any]) -> User:
+        raw_prefs = doc.get("notification_prefs") or {}
+        merged_prefs = dict(DEFAULT_NOTIFICATION_PREFS)
+        for k, v in raw_prefs.items():
+            if k in merged_prefs:
+                merged_prefs[k] = bool(v)
         return cls(
             id=doc["_id"],
             email=doc["email"],
@@ -38,6 +60,13 @@ class User:
             password_hash=doc["password_hash"],
             role=doc["role"],
             created_at=as_utc(doc["created_at"]),
+            is_active=bool(doc.get("is_active", True)),
+            deactivated_at=as_utc(doc["deactivated_at"]) if doc.get("deactivated_at") else None,
+            mfa_enabled=bool(doc.get("mfa_enabled", False)),
+            mfa_secret_enc=doc.get("mfa_secret_enc"),
+            mfa_pending_secret_enc=doc.get("mfa_pending_secret_enc"),
+            mfa_recovery_hashes=list(doc.get("mfa_recovery_hashes") or []),
+            notification_prefs=merged_prefs,
         )
 
 
@@ -82,7 +111,11 @@ class Document:
     sha256_digest: str
     created_at: datetime
     current_version: int = 1
+    tags: list[str] = field(default_factory=list)
+    category: str | None = None
     deleted_at: datetime | None = None
+    deleted_by_user_id: str | None = None
+    permanently_deleted_at: datetime | None = None
 
     @classmethod
     def from_doc(cls, doc: dict[str, Any]) -> Document:
@@ -97,7 +130,13 @@ class Document:
             sha256_digest=doc["sha256_digest"],
             created_at=as_utc(doc["created_at"]),
             current_version=int(doc.get("current_version", 1)),
+            tags=list(doc.get("tags") or []),
+            category=doc.get("category"),
             deleted_at=as_utc(doc["deleted_at"]) if doc.get("deleted_at") else None,
+            deleted_by_user_id=doc.get("deleted_by_user_id"),
+            permanently_deleted_at=(
+                as_utc(doc["permanently_deleted_at"]) if doc.get("permanently_deleted_at") else None
+            ),
         )
 
 

@@ -64,9 +64,25 @@ This document enumerates the concrete attack vectors considered when designing T
 - **Mitigation:** `prepare_view_response` serves `.html`/`.htm`/`.xhtml`/`.svg`/`.xml` strictly as `text/plain; charset=utf-8` with `X-Content-Type-Options: nosniff` and `Content-Security-Policy: default-src 'none'; sandbox`.
 - **Proof Test:** `test_xss_neutralization_path_traversal_and_web_csrf`
 
+## 8. MFA Bypass, Recovery Code Reuse, & Account Takeover
+- **Threat:** Bypassing TOTP by calling `/api/auth/login` or `/login` without a second factor, reusing a recovery code, disabling MFA without reauthenticating, or leaking TOTP secrets/recovery codes in MongoDB.
+- **Mitigation:**
+  - `authenticate_user` issues **no** session cookie or Bearer token when `mfa_enabled=True` until TOTP or a recovery code is verified (`202 mfa_required` on API, `/login/mfa` redirect on Web).
+  - TOTP secrets are Fernet-encrypted at rest (`mfa_secret_enc`), recovery codes are stored solely as SHA-256 hashes and atomically pulled on first use (`$pull`), and disabling MFA requires both `current_password` and a valid TOTP/recovery code.
+- **Proof Test:** `test_mfa_setup_verify_invalid_totp_recovery_single_use_and_bypass_prevention`
+
+## 9. Unauthorized Search, Corrupted Blobs, Trash Access, & Data Export Leakage
+- **Threat:** Inferring private documents via search/filter/pagination, serving corrupted/tampered blobs, accessing trashed documents via old share tokens, or exporting another user's private documents or password hashes.
+- **Mitigation:**
+  - `search_documents` filters strictly over the authenticated user's owned and active shared documents.
+  - `_verify_served_checksum_or_abort` verifies SHA-256 before serving `/view` or `/download`, rejecting mismatches with `409 Conflict` and logging `INTEGRITY_CHECK_FAILED` (while attribution comes from the authenticated audit trail, not the checksum).
+  - Soft-deleted (trashed) documents immediately return `404` across all access paths and share tokens; only owners/admins can restore (`RESTORE`) or permanently purge (`PERMANENT_DELETE`) while keeping audit logs intact.
+  - `export_user_data` exports only the authenticated user's own metadata and visible audit logs without secrets.
+- **Proof Tests:** `test_search_filter_tags_pagination_and_unauthorized_search_prevention`, `test_document_checksum_mismatch_detection`, `test_trash_restore_and_permanent_deletion_authorization`, `test_security_dashboard_session_revocation_export_and_account_deactivation`, `test_encrypted_backup_and_recovery_to_separate_database`
+
 ---
 
-## 8. Honest Residual Limitations
-1. **Local Host Compromise vs. External Anchor:** When `AUDIT_ANCHOR_WEBHOOK_URL` is not configured, `AUDIT_ANCHOR_PATH` resides on the application host's filesystem. If an attacker compromises **both** MongoDB Atlas *and* the application server host (including `AUDIT_ANCHOR_SECRET`), they could rewrite both logs. For production high-assurance deployments, configure `AUDIT_ANCHOR_WEBHOOK_URL` to stream signed anchors to an independent off-host WORM store (e.g., S3 Object Lock or a separate append-only log collector).
+## 10. Honest Residual Limitations
+1. **Local Host Compromise vs. External Anchor:** When `AUDIT_ANCHOR_WEBHOOK_URL` is not configured, `AUDIT_ANCHOR_PATH` resides on the application host's filesystem. If an attacker compromises **both** MongoDB Atlas *and* the application server host (including `AUDIT_ANCHOR_SECRET`), they could rewrite both logs. For production high-assurance deployments, configure `AUDIT_ANCHOR_WEBHOOK_URL` to stream signed anchors to an independent off-host WORM store.
 2. **Browser View-Only DRM:** Server-side enforcement blocks raw binary downloads (`403` on `/download`) and emits `Cache-Control: no-store`, but any pixels/text rendered in a user's browser can still be photographed or screenshotted on the client device.
-3. **Optional External Scanners & SMTP:** Built-in malware scanning detects the EICAR test signature and executable magic headers; full AV coverage requires running ClamAV (`MALWARE_SCANNER_MODE=clamav`) or an HTTP scanner (`webhook`). Similarly, password reset email delivery requires configuring `SMTP_HOST`.
+3. **Optional External Services:** Built-in malware scanning detects the EICAR test signature and executable magic headers; full AV coverage requires running ClamAV (`MALWARE_SCANNER_MODE=clamav`) or an HTTP scanner (`webhook`). Email notifications and password reset emails require configuring `SMTP_HOST` / `SMTP_USER` / `SMTP_PASSWORD` / `SMTP_FROM`, and encrypted backups require setting `BACKUP_ENCRYPTION_KEY`.

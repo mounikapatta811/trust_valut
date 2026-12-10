@@ -1,0 +1,57 @@
+{% extends "base.html" %}
+{% block title %}Notification Settings — TrustVault{% endblock %}
+{% block content %}
+<div class="card-header">
+  <div>
+    <h1>Email Notification Preferences</h1>
+    <p class="muted">Notifications never contain confidential document contents or raw share tokens.</p>
+  </div>
+</div>
+
+{% if not smtp_configured %}
+  <div class="alert alert-info">
+    SMTP delivery is currently not configured (<code>SMTP_HOST</code> is unset). Preferences are saved and notification events are logged without leaking secrets.
+  </div>
+{% endif %}
+
+{% if flash %}
+  <div class="alert alert-success" role="status">{{ flash }}</div>
+{% endif %}
+
+<div class="card">
+  <h2>Alert Events</h2>
+  <form method="post" action="/settings/notifications">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    {% for key, label in event_labels.items() %}
+      <label class="checkbox-row">
+        <input type="checkbox" name="{{ key }}" value="1" {% if user.notification_prefs.get(key, True) %}checked{% endif %}>
+        <span>{{ label }}</span>
+      </label>
+    {% endfor %}
+    <button type="submit" class="btn" style="margin-top: 12px;">Save Preferences</button>
+  </form>
+</div>
+
+<div class="card">
+  <h2>Recent Notification History</h2>
+  {% if logs %}
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>When (UTC)</th><th>Event</th><th>Subject</th><th>Status</th></tr></thead>
+        <tbody>
+          {% for log in logs %}
+            <tr>
+              <td class="mono muted">{{ log.created_at.strftime('%Y-%m-%d %H:%M') }}</td>
+              <td><span class="badge badge-info">{{ log.event_type }}</span></td>
+              <td>{{ log.subject }}</td>
+              <td><span class="badge badge-tag">{{ log.status }}</span></td>
+            </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  {% else %}
+    <div class="empty-state">No notifications recorded yet.</div>
+  {% endif %}
+</div>
+{% endblock %}
