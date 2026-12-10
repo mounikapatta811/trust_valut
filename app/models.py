@@ -49,6 +49,7 @@ class UserSession:
     user_id: str
     created_at: datetime
     expires_at: datetime
+    last_seen_at: datetime | None = None
     revoked_at: datetime | None = None
     ip_address: str | None = None
     user_agent: str | None = None
@@ -62,6 +63,7 @@ class UserSession:
             user_id=doc["user_id"],
             created_at=as_utc(doc["created_at"]),
             expires_at=as_utc(doc["expires_at"]),
+            last_seen_at=as_utc(doc["last_seen_at"]) if doc.get("last_seen_at") else None,
             revoked_at=as_utc(doc["revoked_at"]) if doc.get("revoked_at") else None,
             ip_address=doc.get("ip_address"),
             user_agent=doc.get("user_agent"),
@@ -79,6 +81,7 @@ class Document:
     size_bytes: int
     sha256_digest: str
     created_at: datetime
+    current_version: int = 1
     deleted_at: datetime | None = None
 
     @classmethod
@@ -93,7 +96,41 @@ class Document:
             size_bytes=int(doc["size_bytes"]),
             sha256_digest=doc["sha256_digest"],
             created_at=as_utc(doc["created_at"]),
+            current_version=int(doc.get("current_version", 1)),
             deleted_at=as_utc(doc["deleted_at"]) if doc.get("deleted_at") else None,
+        )
+
+
+@dataclass
+class DocumentVersion:
+    id: str
+    document_id: str
+    version_number: int
+    original_filename: str
+    storage_key: str
+    content_type: str
+    size_bytes: int
+    sha256_digest: str
+    uploaded_by_user_id: str
+    uploaded_by_email: str
+    comment: str | None
+    created_at: datetime
+
+    @classmethod
+    def from_doc(cls, doc: dict[str, Any]) -> DocumentVersion:
+        return cls(
+            id=doc["_id"],
+            document_id=doc["document_id"],
+            version_number=int(doc["version_number"]),
+            original_filename=doc["original_filename"],
+            storage_key=doc["storage_key"],
+            content_type=doc["content_type"],
+            size_bytes=int(doc["size_bytes"]),
+            sha256_digest=doc["sha256_digest"],
+            uploaded_by_user_id=doc["uploaded_by_user_id"],
+            uploaded_by_email=doc["uploaded_by_email"],
+            comment=doc.get("comment"),
+            created_at=as_utc(doc["created_at"]),
         )
 
 
@@ -106,10 +143,18 @@ class DocumentShare:
     permission: str
     share_token: str
     created_at: datetime
+    expires_at: datetime | None = None
+    updated_at: datetime | None = None
     revoked_at: datetime | None = None
     revoked_by_user_id: str | None = None
     shared_with_user: User | None = None
     document: Document | None = None
+
+    @property
+    def is_expired(self) -> bool:
+        if self.expires_at is None:
+            return False
+        return as_utc(self.expires_at) <= utcnow()
 
     @classmethod
     def from_doc(
@@ -127,6 +172,8 @@ class DocumentShare:
             permission=doc["permission"],
             share_token=doc["share_token"],
             created_at=as_utc(doc["created_at"]),
+            expires_at=as_utc(doc["expires_at"]) if doc.get("expires_at") else None,
+            updated_at=as_utc(doc["updated_at"]) if doc.get("updated_at") else None,
             revoked_at=as_utc(doc["revoked_at"]) if doc.get("revoked_at") else None,
             revoked_by_user_id=doc.get("revoked_by_user_id"),
             shared_with_user=shared_with_user,

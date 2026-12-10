@@ -16,11 +16,18 @@ from app.migrations import run_migrations
 def isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     storage_dir = tmp_path / "blobs"
     storage_dir.mkdir(parents=True, exist_ok=True)
+    anchor_file = tmp_path / "audit_anchors.jsonl"
 
     monkeypatch.setattr(app_config.settings, "storage_dir", str(storage_dir))
     monkeypatch.setattr(app_config.settings, "storage_backend", "local")
+    monkeypatch.setattr(app_config.settings, "audit_anchor_path", str(anchor_file))
+    monkeypatch.setattr(app_config.settings, "audit_anchor_interval", 1)
+    monkeypatch.setattr(app_config.settings, "audit_verify_interval_seconds", 0)
     monkeypatch.setattr(app_config.settings, "cookie_secure", False)
     monkeypatch.setattr(app_config.settings, "admin_password", "AdminStrongPass!99")
+    monkeypatch.setattr(app_config.settings, "login_max_attempts", 5)
+    monkeypatch.setattr(app_config.settings, "login_ip_max_attempts", 50)
+    monkeypatch.setattr(app_config.settings, "malware_scanner_mode", "builtin")
 
     mock_client = mongomock.MongoClient(tz_aware=True)
     test_db = mock_client["trustvault_test"]
@@ -34,6 +41,7 @@ def isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
             "app": application,
             "db": test_db,
             "storage_dir": storage_dir,
+            "anchor_file": anchor_file,
         }
 
     app_database.set_database_override(None)

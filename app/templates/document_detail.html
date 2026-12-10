@@ -4,7 +4,7 @@
 <div class="card-header">
   <div>
     <a href="/documents" class="muted">&larr; Back to My Documents</a>
-    <h1 style="margin-top: 6px;">{{ doc.title }}</h1>
+    <h1 style="margin-top: 6px;">{{ doc.title }} <span class="badge badge-info">v{{ doc.current_version }}</span></h1>
   </div>
   <div style="display: flex; gap: 10px; align-items: center; flex-wrap: wrap;">
     {% if permission == 'owner' %}
@@ -18,7 +18,7 @@
     {% endif %}
 
     {% if can_download %}
-      <a href="/documents/{{ doc.id }}/download" class="btn">Download File</a>
+      <a href="/documents/{{ doc.id }}/download" class="btn">Download Latest</a>
     {% else %}
       <span class="muted">Download disabled (view-only permission)</span>
     {% endif %}
@@ -55,29 +55,94 @@
 
 <div class="card">
   <div class="card-header">
-    <h2>Document Preview</h2>
+    <h2>Document Preview {% if selected_version %}(v{{ selected_version }}){% else %}(Latest v{{ doc.current_version }}){% endif %}</h2>
     <span class="muted">Served inline with <span class="mono">Cache-Control: no-store</span></span>
   </div>
-  <iframe src="/documents/{{ doc.id }}/view" class="doc-frame" title="Document Preview"></iframe>
+  <iframe src="{{ preview_url }}" class="doc-frame" title="Document Preview"></iframe>
+</div>
+
+<div class="card">
+  <div class="card-header">
+    <h2>Version History ({{ versions|length }})</h2>
+  </div>
+  {% if can_manage %}
+    <form method="post" action="/documents/{{ doc.id }}/versions" enctype="multipart/form-data" style="margin-bottom: 16px;">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <div class="grid-2">
+        <div class="form-group">
+          <label for="ver_file">Upload New Version</label>
+          <input id="ver_file" type="file" name="file" required>
+        </div>
+        <div class="form-group">
+          <label for="comment">Version Note (optional)</label>
+          <input id="comment" type="text" name="comment" placeholder="e.g., Updated Q4 figures">
+        </div>
+      </div>
+      <button type="submit" class="btn btn-sm">Upload New Version</button>
+    </form>
+  {% endif %}
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>Version</th>
+          <th>Filename</th>
+          <th>Size</th>
+          <th>Note</th>
+          <th>Uploaded (UTC)</th>
+          <th>Actions</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for ver in versions %}
+          <tr>
+            <td><span class="badge badge-info">v{{ ver.version_number }}</span></td>
+            <td>{{ ver.original_filename }}</td>
+            <td>{{ ver.size_bytes|format_bytes }}</td>
+            <td class="muted">{{ ver.comment or '-' }}</td>
+            <td class="muted">{{ ver.created_at.strftime('%Y-%m-%d %H:%M') }}</td>
+            <td>
+              <a href="/documents/{{ doc.id }}?version={{ ver.version_number }}" class="btn btn-secondary btn-sm">Preview</a>
+              {% if can_download %}
+                <a href="/documents/{{ doc.id }}/versions/{{ ver.version_number }}/download" class="btn btn-secondary btn-sm">Download</a>
+              {% endif %}
+            </td>
+          </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
 </div>
 
 {% if can_manage %}
   <div class="grid-2">
     <div class="card">
       <h2>Share With a Colleague</h2>
-      <p class="muted" style="margin-bottom: 12px;">Grant explicit <strong>view</strong> or <strong>download</strong> access.</p>
+      <p class="muted" style="margin-bottom: 12px;">Grant explicit <strong>view</strong> or <strong>download</strong> access with optional expiration.</p>
       <form method="post" action="/documents/{{ doc.id }}/share">
         <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
         <div class="form-group">
           <label for="target_email">Recipient Email</label>
           <input id="target_email" type="email" name="target_email" placeholder="colleague@company.com" required>
         </div>
-        <div class="form-group">
-          <label for="permission">Permission Level</label>
-          <select id="permission" name="permission">
-            <option value="view">View Only (cannot download)</option>
-            <option value="download">View &amp; Download</option>
-          </select>
+        <div class="grid-2">
+          <div class="form-group">
+            <label for="permission">Permission Level</label>
+            <select id="permission" name="permission">
+              <option value="view">View Only (cannot download)</option>
+              <option value="download">View &amp; Download</option>
+            </select>
+          </div>
+          <div class="form-group">
+            <label for="expires_in_hours">Access Expiration</label>
+            <select id="expires_in_hours" name="expires_in_hours">
+              <option value="">Never</option>
+              <option value="1">1 Hour</option>
+              <option value="24">24 Hours</option>
+              <option value="168">7 Days</option>
+              <option value="720">30 Days</option>
+            </select>
+          </div>
         </div>
         <button type="submit" class="btn">Grant Access</button>
       </form>
@@ -86,7 +151,7 @@
     <div class="card">
       <h2>Danger Zone</h2>
       <p class="muted" style="margin-bottom: 14px;">
-        Deleting removes the file from active access immediately and revokes all shares while preserving the audit trail.
+        Deleting removes the file and all versions from active access immediately and revokes all shares while preserving the audit trail.
       </p>
       <form method="post" action="/documents/{{ doc.id }}/delete" onsubmit="return confirm('Delete this document permanently from active access?');">
         <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
@@ -96,7 +161,7 @@
   </div>
 
   <div class="card">
-    <h2>Active Shares ({{ shares|length }})</h2>
+    <h2>Share Management ({{ shares|length }})</h2>
     {% if shares %}
       <div class="table-wrap">
         <table>
@@ -104,20 +169,32 @@
             <tr>
               <th>Colleague</th>
               <th>Permission</th>
+              <th>Shared (UTC)</th>
+              <th>Expires (UTC)</th>
               <th>Direct Share Link</th>
-              <th>Granted (UTC)</th>
+              <th>Update</th>
               <th>Revoke</th>
             </tr>
           </thead>
           <tbody>
             {% for share in shares %}
               <tr>
-                <td>{{ share.shared_with_user.email }}</td>
+                <td>{{ share.shared_with_user.email if share.shared_with_user else 'unknown' }}</td>
                 <td>
-                  {% if share.permission == 'download' %}
+                  {% if share.is_expired %}
+                    <span class="badge badge-danger">Expired</span>
+                  {% elif share.permission == 'download' %}
                     <span class="badge badge-download">Download</span>
                   {% else %}
                     <span class="badge badge-view">View</span>
+                  {% endif %}
+                </td>
+                <td class="muted">{{ share.created_at.strftime('%Y-%m-%d %H:%M') }}</td>
+                <td class="muted">
+                  {% if share.expires_at %}
+                    {{ share.expires_at.strftime('%Y-%m-%d %H:%M') }}
+                  {% else %}
+                    Never
                   {% endif %}
                 </td>
                 <td>
@@ -125,7 +202,23 @@
                     <input type="text" readonly class="share-link-input" value="/s/{{ share.share_token }}">
                   </div>
                 </td>
-                <td class="muted">{{ share.created_at.strftime('%Y-%m-%d %H:%M') }}</td>
+                <td>
+                  <form method="post" action="/documents/{{ doc.id }}/shares/{{ share.id }}/update" style="display: flex; gap: 6px; align-items: center;">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                    <select name="permission" style="width: auto; padding: 4px 6px; font-size: 0.8rem;">
+                      <option value="view" {% if share.permission == 'view' %}selected{% endif %}>View</option>
+                      <option value="download" {% if share.permission == 'download' %}selected{% endif %}>Download</option>
+                    </select>
+                    <select name="expiry_action" style="width: auto; padding: 4px 6px; font-size: 0.8rem;">
+                      <option value="keep">Keep Expiry</option>
+                      <option value="never">Never Expire</option>
+                      <option value="1">+1h</option>
+                      <option value="24">+24h</option>
+                      <option value="168">+7d</option>
+                    </select>
+                    <button type="submit" class="btn btn-secondary btn-sm">Update</button>
+                  </form>
+                </td>
                 <td>
                   <form method="post" action="/documents/{{ doc.id }}/revoke" class="inline-form">
                     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">

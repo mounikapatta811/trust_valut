@@ -477,3 +477,252 @@ def test_empty_and_oversized_upload_rejected(isolated_env, monkeypatch):
         files={"file": ("big.txt", b"0123456789abcdef0", "text/plain")},
     )
     assert big.status_code == 413
+
+
+def test_phase1_external_anchor_detects_full_mongodb_chain_rewrite(isolated_env):
+    from app.audit import GENESIS_HASH, compute_entry_hash, verify_audit_chain
+
+    app = isolated_env["app"]
+    db = isolated_env["db"]
+    alice, _ = _api_register_and_login(app, "alice_anc@example.com", "Alice Anc")
+    alice.post(
+        "/api/documents/upload",
+        data={"title": "Anchored Doc"},
+        files={"file": ("anc.txt", b"anchor check", "text/plain")},
+    )
+
+    # Confirm valid before tampering
+    ok = alice.get("/api/audit/verify").json()
+    assert ok["valid"] is True
+    assert ok["anchors_checked"] >= 1
+
+    # Simulate an attacker with DB write access rewriting the entire MongoDB chain cleanly from seq=1
+    docs = list(db["audit_logs"].find({}).sort("seq", 1))
+    prev = GENESIS_HASH
+    for d in docs:
+        if d["seq"] == 1:
+            d["action"] = "REWRITTEN_ACTION"
+        new_hash = compute_entry_hash(
+            seq=d["seq"],
+            actor_id=d.get("actor_id"),
+            actor_email=d["actor_email"],
+            action=d["action"],
+            document_id=d.get("document_id"),
+            document_title=d.get("document_title"),
+            target_user_id=d.get("target_user_id"),
+            target_email=d.get("target_email"),
+            permission=d.get("permission"),
+            ip_address=d.get("ip_address"),
+            details=d.get("details"),
+            created_at=d["created_at"],
+            prev_hash=prev,
+        )
+        db["audit_logs"].update_one(
+            {"_id": d["_id"]},
+            {"$set": {"action": d["action"], "prev_hash": prev, "entry_hash": new_hash}},
+        )
+        prev = new_hash
+    db["audit_chain_head"].update_one({"_id": "head"}, {"$set": {"last_hash": prev}})
+
+    # Even though the internal MongoDB chain is self-consistent, external anchor catches the rewrite!
+    check = verify_audit_chain(db)
+    assert check["valid"] is False
+    assert "External anchor mismatch" in check["error"]
+
+
+def test_phase2_file_validation_magic_bytes_and_malware_scan(isolated_env):
+    from app.file_security import EICAR_SIGNATURE
+
+    app = isolated_env["app"]
+    alice, _ = _api_register_and_login(app, "alice_fs@example.com", "Alice Files")
+
+    # 1. Blocked executable extension
+    exe = alice.post(
+        "/api/documents/upload",
+        files={"file": ("payload.exe", b"MZ\x90\x00evil", "application/octet-stream")},
+    )
+    assert exe.status_code == 400
+
+    # 2. Spoofed PDF containing Windows PE header or text
+    spoof_pdf = alice.post(
+        "/api/documents/upload",
+        files={"file": ("fake.pdf", b"MZ\x90\x00not a pdf", "application/pdf")},
+    )
+    assert spoof_pdf.status_code == 400
+
+    # 3. MIME mismatch (PNG file claiming application/pdf)
+    mime_bad = alice.post(
+        "/api/documents/upload",
+        files={"file": ("pic.png", b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR", "application/pdf")},
+    )
+    assert mime_bad.status_code == 400
+
+    # 4. Malware signature (EICAR) rejected and logged
+    eicar = alice.post(
+        "/api/documents/upload",
+        files={"file": ("eicar.txt", EICAR_SIGNATURE, "text/plain")},
+    )
+    assert eicar.status_code == 422
+    audit = alice.get("/api/audit").json()["entries"]
+    assert any(e["action"] == "MALWARE_DETECTED" for e in audit)
+
+    # 5. Valid PDF magic signature succeeds
+    good_pdf = alice.post(
+        "/api/documents/upload",
+        files={"file": ("valid.pdf", b"%PDF-1.7\n1 0 obj\n<<>>\nendobj\n", "application/pdf")},
+    )
+    assert good_pdf.status_code == 201
+
+
+def test_phase3_rate_limit_session_rotation_logout_all_and_password_reset(isolated_env, monkeypatch):
+    from app import config as app_config
+    from app.services import request_password_reset
+
+    app = isolated_env["app"]
+    db = isolated_env["db"]
+    monkeypatch.setattr(app_config.settings, "login_max_attempts", 3)
+
+    c1 = TestClient(app)
+    c1.post("/api/auth/register", json={"email": "sec@example.com", "full_name": "Sec User", "password": "Password123!"})
+
+    # 3 failed logins trigger lockout -> 4th attempt returns 429
+    for _ in range(3):
+        r = c1.post("/api/auth/login", json={"email": "sec@example.com", "password": "wrong"})
+        assert r.status_code == 401
+    locked = c1.post("/api/auth/login", json={"email": "sec@example.com", "password": "Password123!"})
+    assert locked.status_code == 429
+    assert "retry-after" in {k.lower() for k in locked.headers.keys()}
+
+    # Clear lock and test session rotation + logout-all
+    db["login_attempts"].delete_many({})
+    login1 = c1.post("/api/auth/login", json={"email": "sec@example.com", "password": "Password123!"})
+    assert login1.status_code == 200
+    tok1 = login1.json()["access_token"]
+
+    # Logging in again on same client rotates old cookie session
+    login2 = c1.post("/api/auth/login", json={"email": "sec@example.com", "password": "Password123!"})
+    assert login2.status_code == 200
+    tok2 = login2.json()["access_token"]
+    assert tok1 != tok2
+    assert c1.get("/api/auth/me", headers={"Authorization": f"Bearer {tok1}"}).status_code == 401
+    assert c1.get("/api/auth/me", headers={"Authorization": f"Bearer {tok2}"}).status_code == 200
+
+    # Second device login
+    c2 = TestClient(app)
+    login3 = c2.post("/api/auth/login", json={"email": "sec@example.com", "password": "Password123!"})
+    tok3 = login3.json()["access_token"]
+    assert c2.get("/api/auth/me", headers={"Authorization": f"Bearer {tok3}"}).status_code == 200
+
+    # Logout all devices revokes both tok2 and tok3
+    out_all = c1.post("/api/auth/logout-all", headers={"Authorization": f"Bearer {tok2}"})
+    assert out_all.status_code == 200
+    assert out_all.json()["revoked_sessions"] >= 2
+    assert c1.get("/api/auth/me", headers={"Authorization": f"Bearer {tok2}"}).status_code == 401
+    assert c2.get("/api/auth/me", headers={"Authorization": f"Bearer {tok3}"}).status_code == 401
+
+    # Idle session timeout
+    login4 = c2.post("/api/auth/login", json={"email": "sec@example.com", "password": "Password123!"})
+    tok4 = login4.json()["access_token"]
+    db["sessions"].update_many({}, {"$set": {"last_seen_at": datetime.now(timezone.utc) - timedelta(hours=5)}})
+    assert c2.get("/api/auth/me", headers={"Authorization": f"Bearer {tok4}"}).status_code == 401
+
+    # Password reset flow with injected mail capture
+    sent: list[tuple[str, str, str]] = []
+    request_password_reset(
+        db,
+        email="sec@example.com",
+        ip="127.0.0.1",
+        email_sender=lambda to, subj, body: sent.append((to, subj, body)),
+    )
+    assert len(sent) == 1
+    m = re.search(r"token=([A-Za-z0-9_-]+)", sent[0][2])
+    assert m is not None
+    reset_token = m.group(1)
+
+    confirm = c1.post("/api/auth/password-reset/confirm", json={"token": reset_token, "new_password": "NewStrongPass!99"})
+    assert confirm.status_code == 200
+    # Token is single-use
+    assert c1.post("/api/auth/password-reset/confirm", json={"token": reset_token, "new_password": "AnotherPass!99"}).status_code == 400
+    # New password works
+    assert c1.post("/api/auth/login", json={"email": "sec@example.com", "password": "NewStrongPass!99"}).status_code == 200
+
+
+def test_phase4_share_expiration_management_and_document_versioning(isolated_env):
+    app = isolated_env["app"]
+    db = isolated_env["db"]
+    alice, _ = _api_register_and_login(app, "alice_p4@example.com", "Alice P4")
+    bob, _ = _api_register_and_login(app, "bob_p4@example.com", "Bob P4")
+
+    # Upload v1
+    up = alice.post(
+        "/api/documents/upload",
+        data={"title": "Policy Doc"},
+        files={"file": ("policy.txt", b"Version 1 content", "text/plain")},
+    )
+    assert up.status_code == 201
+    doc_id = up.json()["id"]
+    assert up.json()["current_version"] == 1
+
+    # Share with Bob as 'view' expiring in 2 hours
+    sh = alice.post(
+        f"/api/documents/{doc_id}/share",
+        json={"target_email": "bob_p4@example.com", "permission": "view", "expires_in_hours": 2},
+    )
+    assert sh.status_code == 200
+    share_id = sh.json()["share_id"]
+    share_token = sh.json()["share_token"]
+    assert sh.json()["expires_at"] is not None
+
+    # Owner uploads v2
+    v2 = alice.post(
+        f"/api/documents/{doc_id}/versions",
+        data={"comment": "Added compliance section"},
+        files={"file": ("policy_v2.txt", b"Version 2 content", "text/plain")},
+    )
+    assert v2.status_code == 201
+    assert v2.json()["version_number"] == 2
+
+    # Bob (view-only) cannot upload a version and cannot download v1 or v2
+    assert (
+        bob.post(
+            f"/api/documents/{doc_id}/versions",
+            files={"file": ("evil.txt", b"hijack", "text/plain")},
+        ).status_code
+        == 403
+    )
+    assert bob.get(f"/api/documents/{doc_id}/versions/1/view").content == b"Version 1 content"
+    assert bob.get(f"/api/documents/{doc_id}/versions/2/view").content == b"Version 2 content"
+    assert bob.get(f"/api/documents/{doc_id}/versions/1/download").status_code == 403
+    assert bob.get(f"/api/documents/{doc_id}/versions/2/download").status_code == 403
+
+    # Owner updates share permission from 'view' -> 'download' via Share Management endpoint
+    upd = alice.patch(
+        f"/api/documents/{doc_id}/shares/{share_id}",
+        json={"permission": "download", "expires_in_hours": 5},
+    )
+    assert upd.status_code == 200
+    assert upd.json()["permission"] == "download"
+    new_token = upd.json()["share_token"]
+    assert new_token != share_token
+
+    # Old token dead after rotation; Bob can now download v1 & v2 using new access
+    assert bob.get(f"/api/s/{share_token}").status_code in (403, 404)
+    assert bob.get(f"/api/s/{new_token}").status_code == 200
+    assert bob.get(f"/api/documents/{doc_id}/versions/1/download").content == b"Version 1 content"
+    assert bob.get(f"/api/documents/{doc_id}/versions/2/download").content == b"Version 2 content"
+
+    # Simulate share expiration in DB -> Bob immediately denied & SHARE_EXPIRED logged
+    db["document_shares"].update_one(
+        {"_id": share_id},
+        {"$set": {"expires_at": datetime.now(timezone.utc) - timedelta(seconds=10)}},
+    )
+    assert bob.get(f"/api/documents/{doc_id}/view").status_code == 403
+    assert bob.get(f"/api/documents/{doc_id}/download").status_code == 403
+    assert bob.get(f"/api/s/{new_token}").status_code == 403
+    assert bob.get("/api/documents").json()["shared"] == []
+
+    audit_entries = alice.get(f"/api/audit?document_id={doc_id}").json()["entries"]
+    actions = [e["action"] for e in audit_entries]
+    assert "VERSION_UPLOAD" in actions
+    assert "SHARE_UPDATED" in actions
+    assert "SHARE_EXPIRED" in actions

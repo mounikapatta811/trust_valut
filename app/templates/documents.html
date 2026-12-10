@@ -55,6 +55,7 @@
             <tr>
               <td>
                 <a href="/documents/{{ doc.id }}"><strong>{{ doc.title }}</strong></a>
+                <span class="badge badge-info">v{{ doc.current_version }}</span>
                 <div><span class="mono muted">{{ doc.id }}</span></div>
               </td>
               <td>{{ doc.original_filename }}</td>
@@ -86,6 +87,7 @@
             <th>Title</th>
             <th>Owner</th>
             <th>Permission</th>
+            <th>Expires (UTC)</th>
             <th>Size</th>
             <th>Actions</th>
           </tr>
@@ -95,6 +97,7 @@
             <tr>
               <td>
                 <a href="/documents/{{ item.document.id }}"><strong>{{ item.document.title }}</strong></a>
+                <span class="badge badge-info">v{{ item.document.current_version }}</span>
                 <div class="muted">{{ item.document.original_filename }}</div>
               </td>
               <td>{{ item.owner.email }}</td>
@@ -103,6 +106,13 @@
                   <span class="badge badge-download">Can Download</span>
                 {% else %}
                   <span class="badge badge-view">View Only</span>
+                {% endif %}
+              </td>
+              <td class="muted">
+                {% if item.share.expires_at %}
+                  {{ item.share.expires_at.strftime('%Y-%m-%d %H:%M') }}
+                {% else %}
+                  Never
                 {% endif %}
               </td>
               <td>{{ item.document.size_bytes|format_bytes }}</td>

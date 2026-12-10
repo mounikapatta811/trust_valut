@@ -18,6 +18,10 @@
           <a href="/documents" class="nav-link">My Documents</a>
           <a href="/audit" class="nav-link">Audit Trail</a>
           <span class="user-pill">{{ user.email }} ({{ user.role }})</span>
+          <form action="/logout-all" method="post" class="inline-form">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <button type="submit" class="btn btn-secondary btn-sm" title="Invalidate all active sessions across devices">Log Out All</button>
+          </form>
           <form action="/logout" method="post" class="inline-form">
             <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
             <button type="submit" class="btn btn-secondary btn-sm">Log Out</button>

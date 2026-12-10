@@ -4,14 +4,25 @@
 <div class="card-header">
   <div>
     <h1>Tamper-Evident Audit Trail</h1>
-    <p class="muted">Append-only security ledger protected by SHA-256 hash chaining, unique sequence enforcement, and HTTP mutation blocking.</p>
+    <p class="muted">Append-only security ledger protected by SHA-256 hash chaining, unique sequence enforcement, external HMAC anchors, and HTTP mutation blocking.</p>
   </div>
-  <a href="/documents" class="btn btn-secondary">My Documents</a>
+  <div style="display: flex; gap: 10px; align-items: center;">
+    <form method="post" action="/audit/anchor" class="inline-form">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <button type="submit" class="btn btn-secondary btn-sm">Anchor Head Now</button>
+    </form>
+    <a href="/documents" class="btn btn-secondary">My Documents</a>
+  </div>
 </div>
+
+{% if flash %}
+  <div class="alert alert-success">{{ flash }}</div>
+{% endif %}
 
 {% if chain_status.valid %}
   <div class="alert alert-success">
-    <strong>Chain Integrity Verified:</strong> {{ chain_status.checked_entries }} / {{ chain_status.total_entries }} entries verified.
+    <strong>Chain Integrity Verified:</strong> {{ chain_status.checked_entries }} / {{ chain_status.total_entries }} entries verified
+    ({{ chain_status.anchors_checked }} external anchors checked).
     Head hash: <span class="mono">{{ chain_status.head_hash[:24] }}&hellip;</span>
   </div>
 {% else %}
@@ -59,9 +70,9 @@
             <td class="mono muted">{{ entry.created_at }}</td>
             <td>{{ entry.actor_email }}</td>
             <td>
-              {% if entry.action == 'ACCESS_DENIED' or entry.action == 'LOGIN_FAILED' %}
+              {% if entry.action in ('ACCESS_DENIED', 'LOGIN_FAILED', 'MALWARE_DETECTED', 'LOGIN_RATE_LIMITED', 'ACCOUNT_LOCKED') %}
                 <span class="badge badge-danger">{{ entry.action }}</span>
-              {% elif entry.action == 'REVOKE' or entry.action == 'DELETE' %}
+              {% elif entry.action in ('REVOKE', 'DELETE', 'SHARE_EXPIRED') %}
                 <span class="badge badge-view">{{ entry.action }}</span>
               {% else %}
                 <span class="badge badge-info">{{ entry.action }}</span>

@@ -4,6 +4,9 @@
 <div class="card auth-box">
   <h1>Sign In</h1>
   <p class="muted" style="margin-bottom: 16px;">Server-side session authentication with Argon2id verification.</p>
+  {% if flash %}
+    <div class="alert alert-success">{{ flash }}</div>
+  {% endif %}
   {% if error %}
     <div class="alert alert-error">{{ error }}</div>
   {% endif %}
@@ -20,7 +23,7 @@
     <button type="submit" class="btn" style="width: 100%;">Sign In</button>
   </form>
   <p class="muted" style="margin-top: 14px; text-align: center;">
-    Need an account? <a href="/register">Create one</a>
+    Need an account? <a href="/register">Create one</a> &middot; <a href="/forgot-password">Forgot password?</a>
   </p>
 </div>
 {% endblock %}

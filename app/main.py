@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import asyncio
+import contextlib
+import logging
 from contextlib import asynccontextmanager
 from urllib.parse import quote
 
@@ -8,7 +11,7 @@ from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
-from app.audit import record_audit
+from app.audit import anchor_current_head, record_audit, verify_audit_chain
 from app.config import settings
 from app.database import close_mongo_client, get_database
 from app.deps import WebAuthRedirect
@@ -19,6 +22,7 @@ from app.routes_web import router as web_router
 from app.security import hash_password
 from app.storage import ensure_storage_root
 
+logger = logging.getLogger("trustvault")
 templates = Jinja2Templates(directory="app/templates")
 
 
@@ -51,12 +55,36 @@ def bootstrap_runtime_state() -> None:
             )
 
 
+async def _periodic_audit_verifier(interval_seconds: int) -> None:
+    """Periodically verify audit hash-chain integrity and write an external anchor."""
+    while True:
+        await asyncio.sleep(interval_seconds)
+        try:
+            db = get_database()
+            result = verify_audit_chain(db)
+            if not result["valid"]:
+                logger.error("Audit integrity check FAILED at seq=%s: %s", result.get("broken_seq"), result.get("error"))
+            else:
+                anchor_current_head(db)
+        except Exception as exc:
+            logger.warning("Periodic audit verification skipped: %s", exc)
+
+
 def create_app() -> FastAPI:
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         bootstrap_runtime_state()
-        yield
-        close_mongo_client()
+        verifier_task: asyncio.Task[None] | None = None
+        if settings.audit_verify_interval_seconds > 0:
+            verifier_task = asyncio.create_task(_periodic_audit_verifier(settings.audit_verify_interval_seconds))
+        try:
+            yield
+        finally:
+            if verifier_task is not None:
+                verifier_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await verifier_task
+            close_mongo_client()
 
     application = FastAPI(
         title=settings.app_name,
@@ -92,12 +120,13 @@ def create_app() -> FastAPI:
     @application.exception_handler(HTTPException)
     async def handle_http_exception(request: Request, exc: HTTPException):
         if request.url.path.startswith("/api/") or "application/json" in request.headers.get("accept", ""):
-            return JSONResponse(status_code=exc.status_code, content={"detail": exc.detail})
+            return JSONResponse(status_code=exc.status_code, content={"detail": exc.detail}, headers=exc.headers)
         return templates.TemplateResponse(
             request,
             "error.html",
             {"status_code": exc.status_code, "detail": exc.detail},
             status_code=exc.status_code,
+            headers=exc.headers,
         )
 
     application.include_router(api_router)

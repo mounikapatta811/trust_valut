@@ -6,7 +6,7 @@ from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Reques
 from pydantic import BaseModel
 from pymongo.database import Database
 
-from app.audit import verify_audit_chain
+from app.audit import anchor_current_head, verify_audit_chain
 from app.authz import get_active_document_or_404, get_effective_permission
 from app.config import settings
 from app.database import get_db
@@ -14,18 +14,24 @@ from app.deps import AuthContext, require_api_auth
 from app.security import SESSION_COOKIE_NAME, client_ip, verify_same_origin_for_api
 from app.services import (
     authenticate_user,
+    confirm_password_reset,
     get_document_shares,
     list_audit_logs_for_user,
+    list_document_versions,
     list_user_documents,
+    logout_all_sessions,
     logout_session,
     prepare_download_response,
     prepare_view_response,
     register_user,
+    request_password_reset,
     resolve_share_token_for_user,
     revoke_share,
     share_document,
     soft_delete_document,
+    update_share,
     upload_document,
+    upload_document_version,
 )
 
 router = APIRouter(prefix="/api", tags=["api"])
@@ -42,9 +48,27 @@ class LoginRequest(BaseModel):
     password: str
 
 
+class PasswordResetRequestBody(BaseModel):
+    email: str
+
+
+class PasswordResetConfirmBody(BaseModel):
+    token: str
+    new_password: str
+
+
 class ShareRequest(BaseModel):
     target_email: str
     permission: str
+    expires_at: str | None = None
+    expires_in_hours: float | None = None
+
+
+class ShareUpdateRequest(BaseModel):
+    permission: str | None = None
+    expires_at: str | None = None
+    expires_in_hours: float | None = None
+    clear_expiry: bool = False
 
 
 class RevokeRequest(BaseModel):
@@ -60,8 +84,25 @@ def _serialize_doc(doc, permission: str | None = None) -> dict:
         "content_type": doc.content_type,
         "size_bytes": doc.size_bytes,
         "sha256_digest": doc.sha256_digest,
+        "current_version": doc.current_version,
         "created_at": doc.created_at.isoformat(),
         "permission": permission,
+    }
+
+
+def _serialize_version(ver) -> dict:
+    return {
+        "id": ver.id,
+        "document_id": ver.document_id,
+        "version_number": ver.version_number,
+        "original_filename": ver.original_filename,
+        "content_type": ver.content_type,
+        "size_bytes": ver.size_bytes,
+        "sha256_digest": ver.sha256_digest,
+        "uploaded_by_user_id": ver.uploaded_by_user_id,
+        "uploaded_by_email": ver.uploaded_by_email,
+        "comment": ver.comment,
+        "created_at": ver.created_at.isoformat(),
     }
 
 
@@ -160,6 +201,39 @@ def api_logout(
     return {"status": "logged_out"}
 
 
+@router.post("/auth/logout-all")
+def api_logout_all(
+    request: Request,
+    response: Response,
+    auth: AuthContext = Depends(require_api_auth),
+    db: Database[dict[str, Any]] = Depends(get_db),
+):
+    verify_same_origin_for_api(request)
+    revoked_count = logout_all_sessions(db, auth.user, request)
+    response.delete_cookie(SESSION_COOKIE_NAME, path="/")
+    return {"status": "logged_out_all", "revoked_sessions": revoked_count}
+
+
+@router.post("/auth/password-reset/request")
+def api_password_reset_request(
+    payload: PasswordResetRequestBody,
+    request: Request,
+    db: Database[dict[str, Any]] = Depends(get_db),
+):
+    request_password_reset(db, email=payload.email, ip=client_ip(request))
+    return {"status": "ok", "message": "If an account with that email exists, a reset link has been sent."}
+
+
+@router.post("/auth/password-reset/confirm")
+def api_password_reset_confirm(
+    payload: PasswordResetConfirmBody,
+    request: Request,
+    db: Database[dict[str, Any]] = Depends(get_db),
+):
+    confirm_password_reset(db, token=payload.token, new_password=payload.new_password, ip=client_ip(request))
+    return {"status": "password_reset"}
+
+
 @router.get("/auth/me")
 def api_me(auth: AuthContext = Depends(require_api_auth)):
     return {
@@ -183,6 +257,7 @@ def api_list_documents(
                 **_serialize_doc(item["document"], item["permission"]),
                 "owner_email": item["owner"].email,
                 "share_token": item["share"].share_token,
+                "expires_at": item["share"].expires_at.isoformat() if item["share"].expires_at else None,
             }
             for item in data["shared"]
         ],
@@ -229,6 +304,7 @@ def api_get_document(
                 "permission": s.permission,
                 "share_token": s.share_token,
                 "created_at": s.created_at.isoformat(),
+                "expires_at": s.expires_at.isoformat() if s.expires_at else None,
             }
             for s in shares
         ]
@@ -265,6 +341,71 @@ def api_download_document(
     )
 
 
+@router.get("/documents/{document_id}/versions")
+def api_list_versions(
+    document_id: str,
+    auth: AuthContext = Depends(require_api_auth),
+    db: Database[dict[str, Any]] = Depends(get_db),
+):
+    versions = list_document_versions(db, user=auth.user, document_id=document_id)
+    return {"versions": [_serialize_version(v) for v in versions]}
+
+
+@router.post("/documents/{document_id}/versions", status_code=status.HTTP_201_CREATED)
+async def api_upload_version(
+    document_id: str,
+    request: Request,
+    file: UploadFile = File(...),
+    comment: str | None = Form(default=None),
+    auth: AuthContext = Depends(require_api_auth),
+    db: Database[dict[str, Any]] = Depends(get_db),
+):
+    verify_same_origin_for_api(request)
+    ver = await upload_document_version(
+        db,
+        actor=auth.user,
+        document_id=document_id,
+        file=file,
+        comment=comment,
+        ip=client_ip(request),
+    )
+    return _serialize_version(ver)
+
+
+@router.get("/documents/{document_id}/versions/{version_number}/view")
+def api_view_document_version(
+    document_id: str,
+    version_number: int,
+    request: Request,
+    auth: AuthContext = Depends(require_api_auth),
+    db: Database[dict[str, Any]] = Depends(get_db),
+):
+    return prepare_view_response(
+        db,
+        user=auth.user,
+        document_id=document_id,
+        version_number=version_number,
+        ip=client_ip(request),
+    )
+
+
+@router.get("/documents/{document_id}/versions/{version_number}/download")
+def api_download_document_version(
+    document_id: str,
+    version_number: int,
+    request: Request,
+    auth: AuthContext = Depends(require_api_auth),
+    db: Database[dict[str, Any]] = Depends(get_db),
+):
+    return prepare_download_response(
+        db,
+        user=auth.user,
+        document_id=document_id,
+        version_number=version_number,
+        ip=client_ip(request),
+    )
+
+
 @router.post("/documents/{document_id}/share")
 def api_share_document(
     document_id: str,
@@ -280,6 +421,8 @@ def api_share_document(
         document_id=document_id,
         target_email=payload.target_email,
         permission=payload.permission,
+        expires_at=payload.expires_at,
+        expires_in_hours=payload.expires_in_hours,
         ip=client_ip(request),
     )
     return {
@@ -289,6 +432,38 @@ def api_share_document(
         "permission": share.permission,
         "share_token": share.share_token,
         "share_url": f"/s/{share.share_token}",
+        "expires_at": share.expires_at.isoformat() if share.expires_at else None,
+    }
+
+
+@router.patch("/documents/{document_id}/shares/{share_id}")
+def api_update_share(
+    document_id: str,
+    share_id: str,
+    payload: ShareUpdateRequest,
+    request: Request,
+    auth: AuthContext = Depends(require_api_auth),
+    db: Database[dict[str, Any]] = Depends(get_db),
+):
+    verify_same_origin_for_api(request)
+    share = update_share(
+        db,
+        actor=auth.user,
+        document_id=document_id,
+        share_id=share_id,
+        permission=payload.permission,
+        expires_at=payload.expires_at,
+        expires_in_hours=payload.expires_in_hours,
+        clear_expiry=payload.clear_expiry,
+        ip=client_ip(request),
+    )
+    return {
+        "share_id": share.id,
+        "document_id": share.document_id,
+        "shared_with_user_id": share.shared_with_user_id,
+        "permission": share.permission,
+        "share_token": share.share_token,
+        "expires_at": share.expires_at.isoformat() if share.expires_at else None,
     }
 
 
@@ -377,6 +552,17 @@ def api_verify_audit_chain(
     db: Database[dict[str, Any]] = Depends(get_db),
 ):
     return verify_audit_chain(db)
+
+
+@router.post("/audit/anchor")
+def api_anchor_audit_chain(
+    request: Request,
+    auth: AuthContext = Depends(require_api_auth),
+    db: Database[dict[str, Any]] = Depends(get_db),
+):
+    verify_same_origin_for_api(request)
+    anchor = anchor_current_head(db)
+    return {"status": "anchored" if anchor else "empty", "anchor": anchor}
 
 
 @router.api_route("/audit/{path:path}", methods=["POST", "PUT", "PATCH", "DELETE"])

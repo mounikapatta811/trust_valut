@@ -128,3 +128,22 @@ A naive MongoDB conversion stored uploaded files only on local disk (`./storage/
 - Implemented **MongoDB GridFS** (`document_blobs` bucket in `app/storage.py`) when `STORAGE_BACKEND=gridfs`, persisting file bytes directly inside MongoDB Atlas alongside metadata (with automatic isolated disk fallback for `mongomock` tests).
 - Replaced `count_documents` with an optimistic Compare-And-Swap (`update_one({"_id": "head", "last_seq": current_seq, "last_hash": prev_hash}, ...)`) on `audit_chain_head` paired with a unique `seq` index (`app/migrations.py`, `app/audit.py`).
 - Verified all 11 security & integration tests pass against `mongomock` + `run_migrations`.
+- **Commit:** [`8f19383`](../../commit/8f19383)
+
+---
+
+## Entry 8 — 2026-12-10 — Phases 1–4 Hardening, External Anchors, & `Retry-After` Header Bug
+**Prompt / Goal:**  
+Harden TrustVault across Phases 1–4: external HMAC audit anchoring against full DB rewrites, magic-byte & malware file validation, login rate limiting with `Retry-After`, session rotation & logout-all, share expiration & management, and document versioning.
+
+**What the AI produced first:**  
+The initial global `HTTPException` handler in `app/main.py` constructed `JSONResponse(status_code=exc.status_code, content={"detail": exc.detail})` without forwarding `exc.headers`, and internal audit verification checked only the MongoDB chain.
+
+**What was wrong with it:**  
+1. **Dropped `Retry-After` on `429` Lockout:** When `check_login_rate_limit` raised `HTTPException(429, headers={"Retry-After": ...})`, the custom exception handler stripped the `Retry-After` header.
+2. **Full-Chain Rewrite Risk in MongoDB:** Hash chaining alone inside MongoDB cannot detect an attacker with DB write access rewriting every `audit_logs` document from `seq=1`.
+
+**What I did instead:**  
+- Updated `handle_http_exception` in `app/main.py` to forward `headers=exc.headers`.
+- Implemented external HMAC-signed hash anchoring (`write_external_anchor`, `verify_audit_chain` cross-checks, periodic `_periodic_audit_verifier`, and optional `AUDIT_ANCHOR_WEBHOOK_URL`) in `app/audit.py`.
+- Added Phase 2 file validation (`app/file_security.py`), Phase 3 auth hardening (`app/security.py`), and Phase 4 share expiry/management/versioning (`app/services.py`, `app/routes_api.py`, `app/routes_web.py`), verified by 15 passing tests in `tests/test_trustvault_security.py`.

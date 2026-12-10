@@ -1,75 +1,72 @@
 # TrustVault Threat Model (`THREATS.md`)
 
-This document enumerates the concrete attack vectors considered when designing TrustVault, how the application defeats each one on the server, and the automated tests in `tests/test_trustvault_security.py` that prove each control works.
+This document enumerates the concrete attack vectors considered when designing TrustVault, how the application defeats each one on the server, the automated tests in `tests/test_trustvault_security.py` that prove each control works, and honest remaining limitations.
 
 ---
 
 ## 1. Broken Object Level Authorization / IDOR (G1)
-- **Threat:** An authenticated ordinary user (`Bob`) guesses, increments, or copies another user's (`Alice`) document UUID or `/api/documents/{id}` URL to view or download a private file.
+- **Threat:** An authenticated ordinary user (`Bob`) guesses, increments, or copies another user's (`Alice`) document UUID or `/api/documents/{id}` URL to view or download a private file (or any older version of that file).
 - **Mitigation:**
   - Documents use 122-bit random UUIDv4 IDs (`app/models.py:new_uuid`), preventing sequential enumeration.
-  - More importantly, every single document read/preview/download route invokes `require_can_view` or `require_can_download` in `app/authz.py`, querying `Document.owner_id` and active `DocumentShare` rows (`revoked_at IS NULL`) live in the database.
+  - Every document and version read/preview/download route invokes `require_can_view` or `require_can_download` in `app/authz.py`, querying `documents.owner_id` and active `document_shares` (`revoked_at: None`, unexpired `expires_at`) live in MongoDB.
   - Rejected attempts return `403 Forbidden` (or `404` when nonexistent) and write an `ACCESS_DENIED` entry to `audit_logs`.
-- **Proof Test:** `test_g1_private_by_default_and_no_unauthorized_access`
+- **Proof Tests:** `test_g1_private_by_default_and_no_unauthorized_access`, `test_phase4_share_expiration_management_and_document_versioning`
 
-## 2. Direct Static File Exposure & Path Traversal (G1)
-- **Threat:** An attacker requests `/static/uploads/secret.pdf` directly, or uploads a file named `../../app/main.py` or `../../etc/passwd` to overwrite or read server files.
+## 2. Direct Static File Exposure, Extension Spoofing & Path Traversal (G1, Phase 2)
+- **Threat:** An attacker requests `/static/...`, uploads `../../evil.svg` or `payload.exe`, renames an executable to `.pdf`, mismatches MIME headers, uploads EICAR/malware, or floods memory with an oversized upload.
 - **Mitigation:**
-  - Uploaded files are never placed under `app/static`. They are streamed into an isolated `STORAGE_DIR` under a freshly generated 32-char hex `storage_key` (`app/storage.py:save_uploaded_blob`).
-  - `resolve_blob_path` validates `storage_key.isalnum()` and asserts `target.parent == root`.
-  - Original filenames are sanitized (`app/security.py:sanitize_filename`) and encoded safely in `Content-Disposition` (`RFC 5987`).
-- **Proof Test:** `test_xss_neutralization_path_traversal_and_web_csrf`
+  - Uploaded blobs are stored privately in MongoDB GridFS (`document_blobs`) or an isolated `STORAGE_DIR` outside `app/static`, keyed only by random 32-char hex UUIDs (`storage_key`).
+  - `validate_extension_and_mime` (`app/file_security.py`) blocks dangerous executables (`.exe`, `.dll`, `.bat`, `.ps1`, `.php`, etc.) and enforces an explicit allowlist + MIME consistency.
+  - `verify_file_signature` checks magic bytes (`%PDF-`, PNG, JPEG, GIF, WebP, `PK` OOXML/ZIP, OLE2, RTF) and blocks PE/ELF/Mach-O headers across all uploads.
+  - `save_uploaded_blob` (`app/storage.py`) streams uploads in 64KB chunks, enforcing `MAX_UPLOAD_BYTES` mid-stream before completing GridFS/disk writes.
+  - `scan_for_malware` runs configurable scanning (`builtin` EICAR signature check, `clamav` TCP `INSTREAM`, or `webhook` HTTP scanner), recording `MALWARE_DETECTED` and rejecting with `422`.
+  - Original filenames are sanitized (`app/security.py:sanitize_filename`) and encoded via RFC 5987 `Content-Disposition`.
+- **Proof Tests:** `test_xss_neutralization_path_traversal_and_web_csrf`, `test_phase2_file_validation_magic_bytes_and_malware_scan`, `test_empty_and_oversized_upload_rejected`
 
-## 3. Stale Access After Revocation / Share-Token Reuse (G2)
-- **Threat:** After `Alice` revokes `Bob`'s access, `Bob` tries to continue accessing the file via a previously bookmarked `/documents/{id}/download`, `/api/documents/{id}/view`, `/s/{share_token}`, `/s/{share_token}/download`, or via browser/proxy cache. Alternatively, `Alice` later re-shares the document and `Bob` tries an old leaked `share_token`.
+## 3. Stale Access After Revocation, Expiration, or Share-Token Reuse (G2, Phase 4)
+- **Threat:** After `Alice` revokes `Bob`'s access, or after a time-limited share expires, `Bob` tries to continue accessing the file via `/documents/{id}/download`, `/api/documents/{id}/view`, `/s/{share_token}`, `/s/{share_token}/download`, or browser cache.
 - **Mitigation:**
-  - Zero authorization state is cached in cookies or in memory. Every request resolves live database state where `DocumentShare.revoked_at IS NULL`.
-  - Re-sharing revokes any prior `DocumentShare` row and issues a fresh `share_token` (`app/services.py:share_document`), so revoked tokens are permanently dead.
-  - All `/view` and `/download` responses emit `Cache-Control: no-store, no-cache, must-revalidate, max-age=0, private` and `Pragma: no-cache`.
-- **Proof Test:** `test_g2_immediate_revocation_kills_all_paths_and_tokens`
+  - Zero authorization state is cached in cookies or in memory. Every request resolves live MongoDB state (`revoked_at: None` and `expires_at > now()`).
+  - Expired shares are rejected immediately with `403`, hidden from `Shared With Me`, and recorded once as `SHARE_EXPIRED` in `audit_logs`.
+  - Updating permissions via `PATCH /api/documents/{id}/shares/{share_id}` or re-sharing rotates `share_token`, invalidating the previous token permanently.
+  - All `/view` and `/download` responses emit `Cache-Control: no-store, no-cache, must-revalidate, max-age=0, private`.
+- **Proof Tests:** `test_g2_immediate_revocation_kills_all_paths_and_tokens`, `test_phase4_share_expiration_management_and_document_versioning`
 
-## 4. Share Token Leakage / Cross-User Token Theft (G1, G2)
-- **Threat:** `Bob` forwards his `/s/{share_token}` link to `Carol` (who was never granted access), and `Carol` tries to open or download the document.
+## 4. Share Token Leakage & Privilege Escalation (G1, G3, G4)
+- **Threat:** `Carol` steals `Bob`'s `/s/{share_token}`; a `view`-only user tries `/download` or `/versions/{n}/download`; a recipient tries to share, update shares, upload versions, revoke, delete, or read the audit trail; or an attacker passes `{"role": "admin"}` during signup.
 - **Mitigation:**
-  - Share links require authentication and bind strictly to the recipient (`share.shared_with_user_id == current_user.id`) in `app/services.py:resolve_share_token_for_user`. Any other logged-in user receives `403 Forbidden` and triggers an `ACCESS_DENIED` audit log.
-- **Proof Test:** `test_g3_permission_levels_view_cannot_download_or_share`
-
-## 5. Horizontal & Vertical Privilege Escalation on Permissions (G3, G4)
-- **Threat:**
-  1. A user with `view` permission calls `/documents/{id}/download` or `/s/{token}/download` directly, bypassing the hidden Download button in the UI.
-  2. A recipient with `view` or `download` calls `POST /documents/{id}/share` to escalate themselves to `download`, share with a third party, revoke other users, or `DELETE /documents/{id}`.
-  3. An attacker registers with `{"role": "admin"}` in the JSON body (mass assignment).
-- **Mitigation:**
-  - `require_can_download` (`app/authz.py`) explicitly rejects `view` users with `403 Forbidden`.
-  - `require_can_manage` (`app/authz.py`) strictly restricts share, revoke, and delete operations to `owner` or `admin`.
-  - `register_user` (`app/services.py`) ignores any client-supplied role and hardcodes `role="user"`.
+  - Share links bind strictly to `share.shared_with_user_id == current_user.id`.
+  - `require_can_download` rejects `view` users with `403`.
+  - `require_can_manage` restricts sharing, share updates, revocation, version uploads, and deletion to `owner` or `admin`.
+  - `register_user` ignores client-supplied roles and hardcodes `role="user"`.
 - **Proof Tests:** `test_g3_permission_levels_view_cannot_download_or_share`, `test_g4_owners_only_share_revoke_delete_and_audit_access`, `test_auth_lifecycle_and_role_escalation_blocked`
 
-## 6. Audit Log Deletion, Forgery, or Silent Tampering (G5)
-- **Threat:** An attacker or rogue user attempts to edit/delete audit entries via HTTP (`PUT`/`PATCH`/`DELETE /api/audit/{id}`), delete a document to wipe its audit trail, or tamper directly with documents in MongoDB's `audit_logs` collection.
+## 5. Audit Log Tampering, Sequence Gaps, & Full Chain Rewrite (G5)
+- **Threat:** An attacker deletes/edits audit entries via HTTP (`PUT`/`PATCH`/`DELETE /api/audit/{id}`), deletes a document to erase its trail, races concurrent writes, or obtains direct MongoDB write access and rewrites the entire `audit_logs` hash chain from `seq=1`.
 - **Mitigation:**
-  - HTTP mutation methods on `/api/audit/*` are explicitly rejected with `405 Method Not Allowed`.
-  - Documents use soft-delete (`deleted_at`) while preserving `audit_logs` entries and `document_title` snapshots forever.
-  - A unique index (`uq_audit_seq`) prevents duplicate sequence numbers, and `record_audit` updates `audit_chain_head` with optimistic compare-and-swap (`last_seq`, `last_hash`) so concurrent writers cannot fork the chain.
-  - Every `audit_logs` entry computes a SHA-256 `entry_hash` over canonical JSON including `seq`, all event fields, UTC microsecond timestamp, and `prev_hash`. `verify_audit_chain` (`app/audit.py`) detects any gap, reorder, or field mutation.
-- **Proof Test:** `test_g5_audit_trail_completeness_immutability_and_tamper_detection`, `test_g4_owners_only_share_revoke_delete_and_audit_access`
+  - HTTP mutation methods on `/api/audit/*` return `405 Method Not Allowed`.
+  - Documents use soft-delete (`deleted_at`), preserving `audit_logs` entries forever.
+  - `record_audit` (`app/audit.py`) uses MongoDB multi-document transactions (on replica sets like Atlas) plus optimistic Compare-And-Swap on `audit_chain_head` and a unique `seq` index (`uq_audit_seq`).
+  - Periodic and event-driven **external immutable hash anchoring** writes HMAC-SHA256 signed checkpoints (`seq`, `head_hash`, `hmac_signature`) outside MongoDB to `AUDIT_ANCHOR_PATH` (and optional `AUDIT_ANCHOR_WEBHOOK_URL`), verified periodically by `_periodic_audit_verifier` and on every `verify_audit_chain` call.
+- **Proof Tests:** `test_g5_audit_trail_completeness_immutability_and_tamper_detection`, `test_phase1_external_anchor_detects_full_mongodb_chain_rewrite`
 
-## 7. Stored XSS via Malicious Document Uploads
-- **Threat:** An attacker uploads an `.svg` or `.html` document containing `<script>alert(document.cookie)</script>` or `<svg onload=...>`, shares it with a victim, and executes JavaScript inside TrustVault's origin when the victim opens `/documents/{id}/view`.
+## 6. Brute-Force Login, Session Fixation, Idle Sessions & CSRF (Phase 3)
+- **Threat:** Password guessing against user accounts, reusing a pre-login session cookie (fixation), keeping stolen sessions alive indefinitely, leaving secondary devices logged in after compromise, or cross-site CSRF form/API attacks.
 - **Mitigation:**
-  - `prepare_view_response` (`app/services.py`) neutralizes `.html`, `.htm`, `.xhtml`, `.svg`, and `.xml` files by serving them as `text/plain; charset=utf-8` with `X-Content-Type-Options: nosniff` and `Content-Security-Policy: default-src 'none'; sandbox`.
-  - Session cookies are `HttpOnly` so JavaScript cannot read session tokens even in theory.
+  - Persistent MongoDB-backed `login_attempts` limiter locks an account/IP for `LOGIN_LOCKOUT_MINUTES` after `LOGIN_MAX_ATTEMPTS` failures (`429 Too Many Requests` + `Retry-After` + `ACCOUNT_LOCKED` audit event).
+  - `create_server_session` rotates/revokes any incoming session cookie on login; `resolve_session_from_request` enforces both `expires_at` and `SESSION_IDLE_MINUTES`.
+  - `POST /logout-all` & `/api/auth/logout-all` invalidate all active sessions across devices; password reset (`confirm_password_reset`) revokes all active sessions and enforces single-use SHA-256 hashed reset tokens.
+  - HTML form POSTs require per-session synchronizer `csrf_token`; cookie-authenticated API calls enforce `Sec-Fetch-Site != cross-site` and `Origin` checks alongside `SameSite=Lax`.
+- **Proof Tests:** `test_phase3_rate_limit_session_rotation_logout_all_and_password_reset`, `test_expired_session_rejected_and_cross_site_api_blocked`, `test_xss_neutralization_path_traversal_and_web_csrf`
+
+## 7. Stored XSS via Uploaded Documents
+- **Threat:** Uploading `.svg` or `.html` with `<script>` or `onload=` payloads.
+- **Mitigation:** `prepare_view_response` serves `.html`/`.htm`/`.xhtml`/`.svg`/`.xml` strictly as `text/plain; charset=utf-8` with `X-Content-Type-Options: nosniff` and `Content-Security-Policy: default-src 'none'; sandbox`.
 - **Proof Test:** `test_xss_neutralization_path_traversal_and_web_csrf`
 
-## 8. Session Hijacking, Post-Logout Reuse, & CSRF
-- **Threat:**
-  1. Reusing a session token after clicking Log Out or after session expiration.
-  2. Tricking an authenticated user into submitting a cross-site form/request to share or delete a document.
-- **Mitigation:**
-  - Sessions are stored server-side in `sessions` as SHA-256 token hashes (`token_hash`) with `expires_at` and `revoked_at`. Logout immediately sets `revoked_at`, invalidating the token on the server.
-  - Cookies use `HttpOnly`, `SameSite=Lax`, and `Secure` (in production).
-  - HTML form POSTs require a per-session synchronizer `csrf_token` (`verify_csrf_for_form`), while cookie-authenticated API calls enforce `Sec-Fetch-Site != cross-site` and `Origin` checks (`verify_same_origin_for_api`).
-- **Proof Tests:** `test_auth_lifecycle_and_role_escalation_blocked`, `test_expired_session_rejected_and_cross_site_api_blocked`, `test_xss_neutralization_path_traversal_and_web_csrf`
+---
 
-## 9. Honest Scope & Residual Risk Note
-- **Browser View-Only DRM Limitation:** While `/documents/{id}/view` blocks attachment downloads for `view`-only users (`403` on `/download`, `Content-Disposition: inline`, `Cache-Control: no-store`), any content rendered on a user's screen can theoretically be photographed or screenshotted by the client device. Server-side enforcement prevents unauthorized raw binary retrieval of non-inline formats and cleanly separates `view` vs `download` capabilities and audit events.
+## 8. Honest Residual Limitations
+1. **Local Host Compromise vs. External Anchor:** When `AUDIT_ANCHOR_WEBHOOK_URL` is not configured, `AUDIT_ANCHOR_PATH` resides on the application host's filesystem. If an attacker compromises **both** MongoDB Atlas *and* the application server host (including `AUDIT_ANCHOR_SECRET`), they could rewrite both logs. For production high-assurance deployments, configure `AUDIT_ANCHOR_WEBHOOK_URL` to stream signed anchors to an independent off-host WORM store (e.g., S3 Object Lock or a separate append-only log collector).
+2. **Browser View-Only DRM:** Server-side enforcement blocks raw binary downloads (`403` on `/download`) and emits `Cache-Control: no-store`, but any pixels/text rendered in a user's browser can still be photographed or screenshotted on the client device.
+3. **Optional External Scanners & SMTP:** Built-in malware scanning detects the EICAR test signature and executable magic headers; full AV coverage requires running ClamAV (`MALWARE_SCANNER_MODE=clamav`) or an HTTP scanner (`webhook`). Similarly, password reset email delivery requires configuring `SMTP_HOST`.

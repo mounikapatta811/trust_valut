@@ -12,7 +12,7 @@ GENESIS_HASH = "0" * 64
 
 
 def run_migrations(db: Database[dict[str, Any]] | None = None) -> list[str]:
-    """Run idempotent MongoDB index and genesis chain migrations."""
+    """Run idempotent MongoDB index and schema migrations."""
     target_db = db if db is not None else get_database()
     applied: list[str] = []
 
@@ -66,6 +66,45 @@ def run_migrations(db: Database[dict[str, Any]] | None = None) -> list[str]:
             upsert=True,
         )
         _mark_applied("0001_initial_collections_and_indexes", "Create unique/query indexes and genesis audit head")
+
+    if not _already_applied("0002_phase2_to_4_indexes"):
+        target_db["document_versions"].create_index(
+            [("document_id", ASCENDING), ("version_number", DESCENDING)],
+            unique=True,
+            name="uq_doc_version_num",
+        )
+        target_db["document_versions"].create_index(
+            [("storage_key", ASCENDING)],
+            unique=True,
+            name="uq_doc_versions_storage_key",
+        )
+        target_db["document_shares"].create_index(
+            [("expires_at", ASCENDING)],
+            name="ix_shares_expires_at",
+        )
+        target_db["login_attempts"].create_index(
+            [("key", ASCENDING)],
+            unique=True,
+            name="uq_login_attempt_key",
+        )
+        target_db["password_reset_tokens"].create_index(
+            [("token_hash", ASCENDING)],
+            unique=True,
+            name="uq_pwd_reset_token_hash",
+        )
+        target_db["password_reset_tokens"].create_index(
+            [("user_id", ASCENDING)],
+            name="ix_pwd_reset_user_id",
+        )
+        # Backfill current_version=1 on any pre-existing documents
+        target_db["documents"].update_many(
+            {"current_version": {"$exists": False}},
+            {"$set": {"current_version": 1}},
+        )
+        _mark_applied(
+            "0002_phase2_to_4_indexes",
+            "Add indexes for document_versions, share expiration, login rate limits, and password resets",
+        )
 
     return applied
 
